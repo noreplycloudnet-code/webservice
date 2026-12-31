@@ -4,10 +4,12 @@ import _Folder from "../../model/Folder.js";
 import _Share from "../../model/Share.js";
 import ShareController from "./ShareController.js";
 import _TelegramSession from "../../model/TelegramSession.js";
+import _UploadSession from "../../model/UploadSession.js";
 import { TelegramClient, Api } from "telegram";
 import { CustomFile } from "telegram/client/uploads.js";
 import { StringSession } from "telegram/sessions/index.js";
 import { readBigIntFromBuffer, generateRandomBytes } from "telegram/Helpers.js";
+import bigInt from "big-integer";
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -47,17 +49,104 @@ setInterval(() => {
     }
 }, 60 * 1000);
 
-// 1.5 GB per chunk (3000 × 512 KB = 150 × 10 MB; under Telegram's 2000 MB single file limit)
+// 1.5 GB per chunk (3000 × 512 KB = 750 × 2 MB; under Telegram's 2000 MB single file limit)
 const TELEGRAM_SAFE_CHUNK_SIZE = 1500 * 1024 * 1024;
 const MT_PART_SIZE = 512 * 1024; // 512 KB — Telegram max MTProto part size
-const HTTP_CHUNK_SIZE = 10 * 1024 * 1024; // 10 MB (exact multiple of 512 KB & exact divisor of 1.5 GB)
+const HTTP_CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB — fast, low-RAM, avoids Render 502/OOM timeouts
 const LARGE_FILE_THRESHOLD = 10 * 1024 * 1024; // Telegram uses SaveBigFilePart above 10 MB
-const MT_UPLOAD_CONCURRENCY = 8; // Parallel 512 KB slices per chunk (sliding window, no batch stalls)
-const MT_SENDER_POOL_SIZE = 4; // Parallel MTProto TCP connections per chunked upload session
+const MT_UPLOAD_CONCURRENCY = 4; // Balanced for 512 MB RAM servers
+const MT_SENDER_POOL_SIZE = 2; // 2 parallel MTProto TCP connections per session
 const SOCKET_EMIT_INTERVAL_MS = 500; // Throttle Socket.IO broadcast POSTs to avoid flooding Render
 const MAX_LOCAL_CACHE_SIZE = 25 * 1024 * 1024; // Only cache files <= 25 MB locally to avoid ENOSPC
 
 const lastSocketEmitMap = new Map(); // uploadId -> timestamp
+const restoreSessionPromises = new Map(); // uploadId -> in-flight restore promise
+
+function serializeSessionForDb(session) {
+    return {
+        uploadId: session.uploadId,
+        userid: session.userid,
+        effectiveOwnerId: session.effectiveOwnerId,
+        parentFolderId: session.parentFolderId || null,
+        name: session.name,
+        mimetype: session.mimetype,
+        size: session.size,
+        isSplit: session.isSplit,
+        totalParts: session.totalParts,
+        parts: Array.from(session.parts.values()).map(p => ({
+            partIndex: p.partIndex,
+            partSize: p.partSize,
+            partCaption: p.partCaption,
+            isLarge: p.isLarge,
+            fileId: p.fileId.toString(),
+            mtPartCount: p.mtPartCount,
+            uploadedParts: Array.from(p.uploadedParts),
+            committed: !!p.committed,
+            telegramMessageId: p.telegramMessageId || null
+        })),
+        uploadedBytes: session.uploadedBytes,
+        canceled: !!session.canceled,
+        lastActivity: new Date(session.lastActivity || Date.now())
+    };
+}
+
+function hydrateSessionFromDb(doc, client = null) {
+    const parts = new Map();
+    for (const p of (doc.parts || [])) {
+        parts.set(p.partIndex, {
+            partIndex: p.partIndex,
+            partSize: p.partSize,
+            partCaption: p.partCaption,
+            isLarge: p.isLarge,
+            fileId: bigInt(String(p.fileId)),
+            mtPartCount: p.mtPartCount,
+            uploadedParts: new Set(p.uploadedParts || []),
+            committed: !!p.committed,
+            committing: false,
+            commitPromise: null,
+            telegramMessageId: p.telegramMessageId || null
+        });
+    }
+    return {
+        _dbId: doc._id,
+        uploadId: doc.uploadId,
+        userid: String(doc.userid),
+        effectiveOwnerId: String(doc.effectiveOwnerId),
+        parentFolderId: doc.parentFolderId || null,
+        name: doc.name,
+        mimetype: doc.mimetype || 'application/octet-stream',
+        size: Number(doc.size),
+        isSplit: !!doc.isSplit,
+        totalParts: Number(doc.totalParts || 1),
+        parts,
+        uploadedBytes: Number(doc.uploadedBytes || 0),
+        canceled: !!doc.canceled,
+        client,
+        senders: [],
+        senderRr: 0,
+        senderPoolPromise: null,
+        lastActivity: doc.lastActivity ? new Date(doc.lastActivity).getTime() : Date.now()
+    };
+}
+
+async function persistUploadSession(session) {
+    try {
+        const data = serializeSessionForDb(session);
+        if (session._dbId) {
+            await MainDB.Update("tblcloud_uploadsessions", new _UploadSession(), [{ _id: session._dbId }, data]);
+        } else {
+            await MainDB.Update("tblcloud_uploadsessions", new _UploadSession(), [{ uploadId: session.uploadId }, data]);
+        }
+    } catch (e) {
+        console.error("Failed to persist upload session:", e?.message || e);
+    }
+}
+
+async function deletePersistedUploadSession(uploadId) {
+    try {
+        await MainDB.Delete("tblcloud_uploadsessions", new _UploadSession(), { uploadId });
+    } catch (_) {}
+}
 
 // Clean up abandoned chunked upload sessions after 2 hours
 setInterval(async () => {
@@ -68,6 +157,7 @@ setInterval(async () => {
             uploadProgressMap.delete(id);
             lastSocketEmitMap.delete(id);
             await cleanupSessionSenders(session);
+            await deletePersistedUploadSession(id);
             const msgIds = Array.from(session.parts.values())
                 .map(p => p.telegramMessageId)
                 .filter(Boolean);
@@ -1196,6 +1286,16 @@ class FileController {
             chunkedUploads.set(uploadId, session);
             uploadProgressMap.set(uploadId, { progress: 0, stage: 'telegram', status: 'uploading' });
 
+            // Persist tiny session metadata in MongoDB so server restarts/crashes can resume seamlessly
+            try {
+                const dbSession = await MainDB.executedata('i', new _UploadSession(), 'tblcloud_uploadsessions', serializeSessionForDb(session), false);
+                if (dbSession?.status === 200 && dbSession?.data?._id) {
+                    session._dbId = dbSession.data._id;
+                }
+            } catch (dbErr) {
+                console.error("Failed to create persisted upload session:", dbErr?.message || dbErr);
+            }
+
             req.ResponseBody = {
                 status: 200,
                 message: "Chunked upload initialized",
@@ -1256,19 +1356,52 @@ class FileController {
         return session.senderPoolPromise;
     }
 
+    async _getOrRestoreSession(uploadId, userid) {
+        let session = chunkedUploads.get(uploadId);
+        if (session) return session;
+
+        // Deduplicate concurrent MongoDB restores after a server restart
+        if (!restoreSessionPromises.has(uploadId)) {
+            const promise = (async () => {
+                try {
+                    const dbRec = await MainDB.getmenual('tblcloud_uploadsessions', new _UploadSession(), [{
+                        $match: { uploadId: String(uploadId) }
+                    }]);
+                    const doc = dbRec?.ResultData?.[0];
+                    if (!doc) return null;
+                    if (String(doc.userid) !== String(userid)) {
+                        return { unauthorized: true };
+                    }
+                    const client = await this._getTelegramClient(userid);
+                    const restored = hydrateSessionFromDb(doc, client);
+                    chunkedUploads.set(uploadId, restored);
+                    return restored;
+                } catch (err) {
+                    console.error("Failed to restore upload session:", err?.message || err);
+                    return null;
+                } finally {
+                    restoreSessionPromises.delete(uploadId);
+                }
+            })();
+            restoreSessionPromises.set(uploadId, promise);
+        }
+
+        return restoreSessionPromises.get(uploadId);
+    }
+
     uploadChunk = async (req, res, next) => {
         const uploadId = req.headers['x-upload-id'];
         const partIndex = Number(req.headers['x-part-index']);
         const chunkOffset = Number(req.headers['x-chunk-offset']);
         try {
             const userid = String(req.headers['uid']);
-            const session = chunkedUploads.get(uploadId);
+            const session = await this._getOrRestoreSession(uploadId, userid);
 
             if (!session) {
                 req.ResponseBody = { status: 404, message: "Upload session not found or expired." };
                 return next();
             }
-            if (session.userid !== userid) {
+            if (session.unauthorized || session.userid !== userid) {
                 req.ResponseBody = { status: 403, message: "Unauthorized upload session." };
                 return next();
             }
@@ -1422,6 +1555,7 @@ class FileController {
 
                     partState.telegramMessageId = tgRes.id;
                     partState.committed = true;
+                    await persistUploadSession(session);
                 })();
                 partState.commitPromise.catch(() => {
                     partState.committing = false;
@@ -1430,6 +1564,9 @@ class FileController {
 
             if (partState.commitPromise) {
                 await partState.commitPromise;
+            } else {
+                // Persist progress in MongoDB once per chunk so restarts resume without losing progress
+                await persistUploadSession(session);
             }
 
             req.ResponseBody = {
@@ -1461,14 +1598,14 @@ class FileController {
         try {
             const userid = String(req.headers['uid']);
             const { uploadId } = req.body || {};
-            const session = chunkedUploads.get(uploadId);
+            const session = await this._getOrRestoreSession(uploadId, userid);
             const ObjectId = Methods.getObjectId();
 
             if (!session) {
                 req.ResponseBody = { status: 404, message: "Upload session not found or expired." };
                 return next();
             }
-            if (session.userid !== userid) {
+            if (session.unauthorized || session.userid !== userid) {
                 req.ResponseBody = { status: 403, message: "Unauthorized upload session." };
                 return next();
             }
@@ -1519,6 +1656,7 @@ class FileController {
             const dbRes = await MainDB.executedata('i', new _File(), 'tblcloud_files', fileData, false);
             chunkedUploads.delete(uploadId);
             await cleanupSessionSenders(session);
+            await deletePersistedUploadSession(uploadId);
 
             if (dbRes.status !== 200) {
                 // Clean up committed Telegram messages if DB insert failed
@@ -1593,6 +1731,7 @@ class FileController {
                         } catch (_) {}
                     }
                 }
+                await deletePersistedUploadSession(uploadId);
                 emitSocketUpdate({
                     uploadId,
                     status: 'cancelled',
