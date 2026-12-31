@@ -1,0 +1,1087 @@
+import { MainDB, Methods, Config } from "../../config/Init.js";
+import _File from "../../model/File.js";
+import _Folder from "../../model/Folder.js";
+import _Share from "../../model/Share.js";
+import ShareController from "./ShareController.js";
+import _TelegramSession from "../../model/TelegramSession.js";
+import { TelegramClient, Api } from "telegram";
+import { CustomFile } from "telegram/client/uploads.js";
+import { StringSession } from "telegram/sessions/index.js";
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { v4 as uuidv4 } from 'uuid';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const uploadDir = path.join(__dirname, '../../../uploads');
+const thumbDir = path.join(uploadDir, 'thumbnails');
+const cacheDir = path.join(uploadDir, 'cache');
+
+export const uploadProgressMap = new Map();
+const activeTelegramClients = new Map(); // userid -> { client, lastUsed }
+
+if (!fs.existsSync(uploadDir)) {
+    fs.mkdirSync(uploadDir, { recursive: true });
+}
+if (!fs.existsSync(thumbDir)) {
+    fs.mkdirSync(thumbDir, { recursive: true });
+}
+if (!fs.existsSync(cacheDir)) {
+    fs.mkdirSync(cacheDir, { recursive: true });
+}
+
+// Disconnect idle pooled clients after 15 minutes
+setInterval(() => {
+    const now = Date.now();
+    for (const [uid, item] of activeTelegramClients.entries()) {
+        if (now - item.lastUsed > 15 * 60 * 1000) {
+            try {
+                item.client._destroyed = true;
+                item.client.disconnect();
+            } catch (_) {}
+            activeTelegramClients.delete(uid);
+        }
+    }
+}, 60 * 1000);
+
+// 1.5 GB per chunk (under Telegram's 2000 MB single file limit and within 3000 parts)
+const TELEGRAM_SAFE_CHUNK_SIZE = 1500 * 1024 * 1024;
+
+function emitSocketUpdate(data) {
+    try {
+        const payload = JSON.stringify({ event: 'upload-progress', uploadId: data.uploadId, data });
+        fetch('http://localhost:5001/api/broadcast', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: payload
+        }).catch(() => {});
+    } catch (_) {}
+}
+
+function createChunkSlice(sourcePath, destPath, start, end) {
+    return new Promise((resolve, reject) => {
+        const readStream = fs.createReadStream(sourcePath, { start, end });
+        const writeStream = fs.createWriteStream(destPath);
+        readStream.pipe(writeStream);
+        writeStream.on('finish', resolve);
+        writeStream.on('error', reject);
+        readStream.on('error', reject);
+    });
+}
+
+class FileController {
+
+    async _uploadToTelegramWithSplitting(client, originalFileName, savePath, uploadId, fileIndex = 0, totalFiles = 1) {
+        const stats = fs.statSync(savePath);
+        const fileSize = stats.size;
+
+        if (fileSize === 0) {
+            throw new Error(`File '${originalFileName}' is empty (0 bytes). Empty files cannot be uploaded to Telegram.`);
+        }
+
+        const isSplit = fileSize > TELEGRAM_SAFE_CHUNK_SIZE;
+        const totalParts = isSplit ? Math.ceil(fileSize / TELEGRAM_SAFE_CHUNK_SIZE) : 1;
+        const uploadedParts = [];
+
+        try {
+            for (let partIndex = 1; partIndex <= totalParts; partIndex++) {
+                let partPath = savePath;
+                let partSize = fileSize;
+                let partCaption = originalFileName;
+                let isTempPart = false;
+
+                if (isSplit) {
+                    const start = (partIndex - 1) * TELEGRAM_SAFE_CHUNK_SIZE;
+                    const end = Math.min(fileSize - 1, partIndex * TELEGRAM_SAFE_CHUNK_SIZE - 1);
+                    partSize = end - start + 1;
+                    partPath = `${savePath}.part_${partIndex}`;
+                    partCaption = `${originalFileName}.part${partIndex}`;
+                    isTempPart = true;
+
+                    // Slice this chunk to a temporary file
+                    await createChunkSlice(savePath, partPath, start, end);
+                }
+
+                try {
+                    const customFile = new CustomFile(partCaption, partSize, partPath);
+
+                    const tgRes = await client.sendFile("me", {
+                        file: customFile,
+                        caption: isSplit ? `${originalFileName} (Part ${partIndex}/${totalParts})` : originalFileName,
+                        forceDocument: true,
+                        workers: 1,
+                        progressCallback: (partProgress) => {
+                            if (uploadId) {
+                                const tracker = uploadProgressMap.get(uploadId);
+                                if (tracker && tracker.canceled) {
+                                    throw new Error("USER_CANCELED");
+                                }
+                                const currentPartProgress = (partIndex - 1 + partProgress) / totalParts;
+                                const overallProgress = Math.min(99, Math.round(((fileIndex + currentPartProgress) / totalFiles) * 100));
+                                uploadProgressMap.set(uploadId, {
+                                    progress: overallProgress,
+                                    stage: 'telegram',
+                                    fileName: isSplit ? `${originalFileName} (Part ${partIndex}/${totalParts})` : originalFileName
+                                });
+                                emitSocketUpdate({
+                                    uploadId,
+                                    progress: overallProgress,
+                                    stage: 'telegram',
+                                    fileName: isSplit ? `${originalFileName} (Part ${partIndex}/${totalParts})` : originalFileName,
+                                    status: 'uploading'
+                                });
+                            }
+                        }
+                    });
+
+                    uploadedParts.push({
+                        partIndex,
+                        totalParts,
+                        telegramMessageId: tgRes.id,
+                        size: partSize
+                    });
+                } finally {
+                    if (isTempPart && fs.existsSync(partPath)) {
+                        try { fs.unlinkSync(partPath); } catch (_) {}
+                    }
+                }
+            }
+
+            return {
+                isSplit,
+                totalParts,
+                parts: uploadedParts,
+                primaryMessageId: uploadedParts[0].telegramMessageId
+            };
+        } catch (err) {
+            // Clean up any uploaded parts in Telegram if an error or cancel occurred
+            if (uploadedParts.length > 0) {
+                try {
+                    const msgIds = uploadedParts.map(p => p.telegramMessageId);
+                    await client.deleteMessages("me", msgIds, { revoke: true });
+                } catch (_) {}
+            }
+            throw err;
+        }
+    }
+
+    async _closeClient(client) {
+        if (!client) return;
+        // Keep pooled clients alive for instant reuse across requests
+        for (const item of activeTelegramClients.values()) {
+            if (item.client === client) return;
+        }
+        try {
+            client._destroyed = true;
+            await client.destroy();
+        } catch (e) {
+            try {
+                await client.disconnect();
+            } catch (_) {}
+        }
+    }
+
+    async _getTelegramClient(userid) {
+        const uidStr = String(userid);
+        const existing = activeTelegramClients.get(uidStr);
+        if (existing && existing.client && !existing.client._destroyed && existing.client.connected) {
+            existing.lastUsed = Date.now();
+            return existing.client;
+        }
+
+        const client = await this._createTelegramClient(userid);
+        activeTelegramClients.set(uidStr, { client, lastUsed: Date.now() });
+        return client;
+    }
+
+    async _createTelegramClient(userid) {
+        const ObjectId = Methods.getObjectId();
+        const sessionRecord = await MainDB.getmenual("tblcloud_telegramsession", new _TelegramSession(), [{ $match: { userid: new ObjectId(userid), status: 1 } }]);
+        
+        if (!sessionRecord || !sessionRecord.ResultData || sessionRecord.ResultData.length === 0) {
+            throw new Error("Telegram account not linked or session expired. Please log in with Telegram again.");
+        }
+
+        const encryptedSession = sessionRecord.ResultData[0].sessionString;
+        const parts = encryptedSession.split('.');
+        const sessionStringText = parts.length > 1 ? Methods.decryptData(parts[0], parts[1]) : encryptedSession; 
+
+        if (!sessionStringText || typeof sessionStringText !== 'string') {
+            throw new Error("Telegram session is invalid or expired. Please re-login with Telegram.");
+        }
+
+        const stringSession = new StringSession(sessionStringText);
+        const client = new TelegramClient(stringSession, Config.TelegramApiId, Config.TelegramApiHash, {
+            connectionRetries: 3,
+            autoReconnect: false,
+        });
+        client.setLogLevel("none");
+        client._errorHandler = () => {};
+        
+        await client.connect();
+        return client;
+    }
+
+    uploadFile = async (req, res, next) => {
+        let client = null;
+        const body = req.body || {};
+        const uploadId = body.uploadId || req.headers['upload-id'];
+        try {
+            const userid = req.headers['uid'];
+            const parentFolderId = body.parentFolderId === 'null' ? null : body.parentFolderId;
+            const ObjectId = Methods.getObjectId();
+
+            if (!req.files || Object.keys(req.files).length === 0) {
+                return res.json({ status: 400, message: "No files were uploaded." });
+            }
+
+            // Check upload permission if uploading into a shared folder
+            let effectiveOwnerId = userid;
+            if (parentFolderId) {
+                const parentFolderResp = await MainDB.getmenual('tblcloud_folders', new _Folder(), [{
+                    $match: { _id: new ObjectId(parentFolderId), isDeleted: 0 }
+                }]);
+                if (parentFolderResp.ResultData && parentFolderResp.ResultData.length > 0) {
+                    const parentFolder = parentFolderResp.ResultData[0];
+                    if (parentFolder.userId?.toString() !== userid.toString()) {
+                        const folderPerms = await ShareController._getFolderSharePermissions(parentFolderId, userid);
+                        if (!folderPerms || folderPerms.canUpload !== true) {
+                            return res.status(403).json({ status: 403, message: "Upload permission has not been granted for this shared folder." });
+                        }
+                        effectiveOwnerId = parentFolder.userId;
+                    }
+                }
+            }
+
+            if (uploadId) {
+                uploadProgressMap.set(uploadId, { progress: 0, stage: 'preparing', status: 'preparing' });
+            }
+
+            // Initialize Telegram client for the authenticated user
+            client = await this._getTelegramClient(userid);
+
+            // express-fileupload can send a single object or an array
+            let files = req.files.files;
+            if (!Array.isArray(files)) {
+                files = [files];
+            }
+
+            let savedFiles = [];
+
+            for (let i = 0; i < files.length; i++) {
+                const file = files[i];
+                const uniqueName = `${Date.now()}-${uuidv4()}-${file.name.replace(/\s+/g, '_')}`;
+                const savePath = path.join(uploadDir, uniqueName);
+
+                // Temporarily save file locally for Telegram dispatch
+                await file.mv(savePath);
+
+                try {
+                    const uploadResult = await this._uploadToTelegramWithSplitting(client, file.name, savePath, uploadId, i, files.length);
+
+                    const fileData = {
+                        name: file.name,
+                        originalName: file.name,
+                        mimetype: file.mimetype,
+                        size: file.size,
+                        url: `/uploads/${uniqueName}`,
+                        telegramMessageId: uploadResult.primaryMessageId,
+                        isSplit: uploadResult.isSplit,
+                        totalParts: uploadResult.totalParts,
+                        parts: uploadResult.parts,
+                        parentFolderId: parentFolderId ? new ObjectId(parentFolderId) : null,
+                        userId: new ObjectId(effectiveOwnerId),
+                        uploadedByUserId: new ObjectId(userid),
+                        isDeleted: 0,
+                        isStarred: 0
+                    };
+
+                    const dbRes = await MainDB.executedata('i', new _File(), 'tblcloud_files', fileData, false);
+                    if (dbRes.status === 200) {
+                        savedFiles.push(dbRes.data);
+                        // 1. Cache full file locally for instant sub-10ms downloads & previews
+                        try {
+                            fs.copyFileSync(savePath, path.join(cacheDir, `${dbRes.data._id}`));
+                        } catch (e) {
+                            console.error("Failed to cache full file:", e);
+                        }
+                        // 2. Cache thumbnail locally if image for instant rendering
+                        if (file.mimetype?.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif)$/i.test(file.name)) {
+                            try {
+                                fs.copyFileSync(savePath, path.join(thumbDir, `${dbRes.data._id}.jpg`));
+                            } catch (e) {
+                                console.error("Failed to cache thumbnail:", e);
+                            }
+                        }
+                    }
+                } finally {
+                    // Always clean up local temporary file immediately so nothing is retained in uploads/
+                    if (fs.existsSync(savePath)) {
+                        try {
+                            fs.unlinkSync(savePath);
+                        } catch (e) {
+                            console.error("Failed to delete temp file:", e);
+                        }
+                    }
+                }
+            }
+
+            if (uploadId) {
+                uploadProgressMap.set(uploadId, { progress: 100, stage: 'completed' });
+                emitSocketUpdate({
+                    uploadId,
+                    progress: 100,
+                    stage: 'completed',
+                    status: 'completed'
+                });
+                setTimeout(() => uploadProgressMap.delete(uploadId), 30000);
+            }
+
+            req.ResponseBody = { status: 200, message: "Files uploaded successfully to your Telegram Saved Messages", data: savedFiles };
+            next();
+        } catch (error) {
+            console.error("Upload error:", error?.message || error);
+            const errStr = error?.message || "";
+            const isTgMissing = errStr.includes("Telegram account not linked") || errStr.includes("session expired");
+            const isPartsError = errStr.includes("FILE_PARTS_INVALID");
+            let message = error.message;
+            if (isPartsError) {
+                message = "Failed to upload file to Telegram: Invalid file parts or unsupported file size. Please ensure the file is not empty and is under 2GB.";
+            }
+            if (uploadId) {
+                emitSocketUpdate({
+                    uploadId,
+                    status: 'failed',
+                    error: message
+                });
+            }
+            req.ResponseBody = { 
+                status: (isTgMissing || isPartsError) ? 400 : 500, 
+                message,
+                telegramConnected: !isTgMissing 
+            };
+            next();
+        } finally {
+            await this._closeClient(client);
+        }
+    };
+
+    uploadFolder = async (req, res, next) => {
+        let client = null;
+        const body = req.body || {};
+        const uploadId = body.uploadId || req.headers['upload-id'];
+        try {
+            const userid = req.headers['uid'];
+            if (uploadId) {
+                uploadProgressMap.set(uploadId, { progress: 0, stage: 'preparing' });
+            }
+            let currentParentFolderId = body.parentFolderId === 'null' ? null : body.parentFolderId;
+            let effectiveOwnerId = userid;
+            if (currentParentFolderId) {
+                const parentFolderResp = await MainDB.getmenual('tblcloud_folders', new _Folder(), [{
+                    $match: { _id: new ObjectId(currentParentFolderId), isDeleted: 0 }
+                }]);
+                if (parentFolderResp.ResultData && parentFolderResp.ResultData.length > 0) {
+                    const parentFolder = parentFolderResp.ResultData[0];
+                    if (parentFolder.userId?.toString() !== userid.toString()) {
+                        const folderPerms = await ShareController._getFolderSharePermissions(currentParentFolderId, userid);
+                        if (!folderPerms || folderPerms.canUpload !== true) {
+                            return res.status(403).json({ status: 403, message: "Upload permission has not been granted for this shared folder." });
+                        }
+                        effectiveOwnerId = parentFolder.userId;
+                    }
+                }
+            }
+            const paths = JSON.parse(body.paths || '[]');
+            const ObjectId = Methods.getObjectId();
+
+            if (!req.files || Object.keys(req.files).length === 0) {
+                req.ResponseBody = { status: 400, message: "No files were uploaded." };
+                return next();
+            }
+            
+            client = await this._getTelegramClient(userid);
+
+            let files = req.files.files;
+            if (!Array.isArray(files)) {
+                files = [files];
+            }
+
+            let folderCache = {};
+
+            for (let i = 0; i < files.length; i++) {
+                const file = files[i];
+                const relativePath = paths[i];
+
+                const parts = relativePath.split('/');
+                const filename = parts.pop();
+
+                let targetParentId = currentParentFolderId;
+                let currentPathBuild = '';
+
+                for (const folderName of parts) {
+                    currentPathBuild += `/${folderName}`;
+                    const cacheKey = `${targetParentId}-${currentPathBuild}`;
+
+                    if (folderCache[cacheKey]) {
+                        targetParentId = folderCache[cacheKey];
+                    } else {
+                        const pipeline = [{
+                            $match: {
+                                name: folderName,
+                                parentFolderId: targetParentId ? new ObjectId(targetParentId) : null,
+                                userId: new ObjectId(userid),
+                                isDeleted: 0
+                            }
+                        }];
+                        const existingFolder = await MainDB.getmenual('tblcloud_folders', new _Folder(), pipeline);
+
+                        if (existingFolder.ResultData && existingFolder.ResultData.length > 0) {
+                            targetParentId = existingFolder.ResultData[0]._id;
+                            folderCache[cacheKey] = targetParentId;
+                        } else {
+                            const folderData = {
+                                name: folderName,
+                                parentFolderId: targetParentId ? new ObjectId(targetParentId) : null,
+                                userId: new ObjectId(userid)
+                            };
+                            const dbRes = await MainDB.executedata('i', new _Folder(), 'tblcloud_folders', folderData, false);
+                            if (dbRes.status === 200) {
+                                targetParentId = dbRes.data._id;
+                                folderCache[cacheKey] = targetParentId;
+                            }
+                        }
+                    }
+                }
+
+                const uniqueName = `${Date.now()}-${uuidv4()}-${file.name.replace(/\s+/g, '_')}`;
+                const savePath = path.join(uploadDir, uniqueName);
+                await file.mv(savePath);
+
+                try {
+                    const uploadResult = await this._uploadToTelegramWithSplitting(client, filename, savePath, uploadId, i, files.length);
+
+                    const fileData = {
+                        name: filename,
+                        originalName: filename,
+                        mimetype: file.mimetype,
+                        size: file.size,
+                        url: `/uploads/${uniqueName}`,
+                        telegramMessageId: uploadResult.primaryMessageId,
+                        isSplit: uploadResult.isSplit,
+                        totalParts: uploadResult.totalParts,
+                        parts: uploadResult.parts,
+                        parentFolderId: targetParentId ? new ObjectId(targetParentId) : null,
+                        userId: new ObjectId(userid),
+                        isDeleted: 0,
+                        isStarred: 0
+                    };
+
+                    const dbRes = await MainDB.executedata('i', new _File(), 'tblcloud_files', fileData, false);
+                    if (dbRes.status === 200) {
+                        try {
+                            fs.copyFileSync(savePath, path.join(cacheDir, `${dbRes.data._id}`));
+                        } catch (e) {}
+                        if (file.mimetype?.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif)$/i.test(filename)) {
+                            try {
+                                fs.copyFileSync(savePath, path.join(thumbDir, `${dbRes.data._id}.jpg`));
+                            } catch (e) {
+                                console.error("Failed to cache thumbnail:", e);
+                            }
+                        }
+                    }
+                } finally {
+                    if (fs.existsSync(savePath)) {
+                        try {
+                            fs.unlinkSync(savePath);
+                        } catch (e) {
+                            console.error("Failed to delete temp file:", e);
+                        }
+                    }
+                }
+            }
+
+            if (uploadId) {
+                uploadProgressMap.set(uploadId, { progress: 100, stage: 'completed' });
+                emitSocketUpdate({
+                    uploadId,
+                    progress: 100,
+                    stage: 'completed',
+                    status: 'completed'
+                });
+                setTimeout(() => uploadProgressMap.delete(uploadId), 30000);
+            }
+
+            req.ResponseBody = { status: 200, message: "Folder uploaded successfully to your Telegram Saved Messages" };
+            next();
+        } catch (error) {
+            console.error("Upload folder error:", error?.message || error);
+            const errStr = error?.message || "";
+            const isTgMissing = errStr.includes("Telegram account not linked") || errStr.includes("session expired");
+            const isPartsError = errStr.includes("FILE_PARTS_INVALID");
+            let message = error.message;
+            if (isPartsError) {
+                message = "Failed to upload folder contents to Telegram: Invalid file parts or unsupported file size.";
+            }
+            if (uploadId) {
+                emitSocketUpdate({
+                    uploadId,
+                    status: 'failed',
+                    error: message
+                });
+            }
+            req.ResponseBody = { 
+                status: (isTgMissing || isPartsError) ? 400 : 500, 
+                message,
+                telegramConnected: !isTgMissing 
+            };
+            next();
+        } finally {
+            await this._closeClient(client);
+        }
+    };
+
+    viewFile = async (req, res, next) => {
+        let client = null;
+        try {
+            const { fileId } = req.params;
+            const isThumb = req.query.thumb === '1' || req.query.thumb === 'true';
+
+            // 1. FAST LOCAL DISK CACHE
+            const thumbPath = path.join(thumbDir, `${fileId}.jpg`);
+            const cachePath = path.join(cacheDir, `${fileId}`);
+
+            // If thumbnail requested and exists on disk, serve instantly (< 10ms)
+            if (isThumb && fs.existsSync(thumbPath)) {
+                res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+                res.setHeader('Content-Type', 'image/jpeg');
+                return res.sendFile(thumbPath);
+            }
+
+            const ObjectId = Methods.getObjectId();
+            let pipeline = [{ $match: { _id: new ObjectId(fileId) } }];
+            let fileRec = await MainDB.getmenual('tblcloud_files', new _File(), pipeline);
+
+            if (!fileRec || !fileRec.ResultData || fileRec.ResultData.length === 0) {
+                try {
+                    pipeline = [{ $match: { _id: fileId } }];
+                    fileRec = await MainDB.getmenual('tblcloud_files', new _File(), pipeline);
+                } catch (_) {}
+            }
+
+            if (!fileRec || !fileRec.ResultData || fileRec.ResultData.length === 0) {
+                if (fs.existsSync(uploadDir)) {
+                    const localFiles = fs.readdirSync(uploadDir);
+                    const matched = localFiles.find(f => f.includes(fileId));
+                    if (matched) {
+                        return res.sendFile(path.join(uploadDir, matched));
+                    }
+                }
+                return res.status(404).send("File not found");
+            }
+
+            const fileData = fileRec.ResultData[0];
+            const fileName = fileData.name || `${fileId}`;
+            const ext = path.extname(fileName).toLowerCase();
+            let contentType = fileData.mimetype;
+
+            if (!contentType || contentType === 'application/octet-stream') {
+                if (ext === '.pdf') contentType = 'application/pdf';
+                else if (['.jpg', '.jpeg'].includes(ext)) contentType = 'image/jpeg';
+                else if (ext === '.png') contentType = 'image/png';
+                else if (ext === '.webp') contentType = 'image/webp';
+                else if (ext === '.gif') contentType = 'image/gif';
+                else if (ext === '.svg') contentType = 'image/svg+xml';
+                else if (ext === '.mp4') contentType = 'video/mp4';
+                else if (ext === '.webm') contentType = 'video/webm';
+                else if (ext === '.mp3') contentType = 'audio/mpeg';
+                else if (['.txt', '.log'].includes(ext)) contentType = 'text/plain';
+                else if (ext === '.html') contentType = 'text/html';
+                else contentType = 'application/octet-stream';
+            }
+
+            // 2. Full file cached on disk - serve with exact MIME type and inline header (< 10ms)
+            if (!isThumb && fs.existsSync(cachePath)) {
+                res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+                res.setHeader('Content-Type', contentType);
+                res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(fileName)}"`);
+                if (fileData.size) res.setHeader('Content-Length', fileData.size);
+                return res.sendFile(cachePath);
+            }
+
+            // If an image doesn't have a cached full file yet, but has a thumb, serve thumb
+            if (!isThumb && (contentType.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif)$/i.test(fileName)) && fs.existsSync(thumbPath)) {
+                res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+                res.setHeader('Content-Type', 'image/jpeg');
+                return res.sendFile(thumbPath);
+            }
+
+            if (fileData.telegramMessageId) {
+                const userid = req.headers['uid'] || fileData.userId?.toString();
+                try {
+                    client = await this._getTelegramClient(userid);
+                } catch (clientErr) {
+                    console.error("Failed to get Telegram client:", clientErr.message);
+                    if (fs.existsSync(thumbPath)) {
+                        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+                        res.setHeader('Content-Type', 'image/jpeg');
+                        return res.sendFile(thumbPath);
+                    }
+                    return res.status(500).send("Telegram connection failed: " + clientErr.message);
+                }
+
+                let msg = null;
+                try {
+                    const messages = await client.getMessages("me", { ids: [fileData.telegramMessageId] });
+                    if (messages && messages.length > 0 && messages[0]) {
+                        msg = messages[0];
+                    }
+                } catch (getMsgErr) {
+                    console.error("Failed to get Telegram message:", getMsgErr.message);
+                }
+
+                if (!msg) {
+                    if (fs.existsSync(thumbPath)) {
+                        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+                        res.setHeader('Content-Type', 'image/jpeg');
+                        return res.sendFile(thumbPath);
+                    }
+                    return res.status(404).send("File not found on Telegram");
+                }
+
+                if (isThumb) {
+                    let thumbBuf = null;
+                    try {
+                        thumbBuf = await client.downloadMedia(msg, { thumb: 1 });
+                    } catch (_) {
+                        try {
+                            thumbBuf = await client.downloadMedia(msg, { thumb: -1 });
+                        } catch (_) {}
+                    }
+
+                    if (!thumbBuf && (fileData.mimetype?.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif)$/i.test(fileData.name)) && (fileData.size || 0) < 15 * 1024 * 1024) {
+                        try {
+                            thumbBuf = await client.downloadMedia(msg, {});
+                        } catch (_) {}
+                    }
+
+                    if (thumbBuf && thumbBuf.length > 0) {
+                        try {
+                            fs.writeFileSync(thumbPath, thumbBuf);
+                            fs.writeFileSync(cachePath, thumbBuf);
+                        } catch (e) {}
+                        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+                        res.setHeader('Content-Type', 'image/jpeg');
+                        return res.send(thumbBuf);
+                    } else {
+                        return res.status(404).send("Thumbnail not available");
+                    }
+                } else {
+                    res.setHeader('Content-Type', fileData.mimetype || 'application/octet-stream');
+                    res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(fileData.name)}"`);
+
+                    if (fileData.isSplit && Array.isArray(fileData.parts) && fileData.parts.length > 0) {
+                        if (fileData.size) {
+                            res.setHeader('Content-Length', fileData.size);
+                        }
+                        const sortedParts = [...fileData.parts].sort((a, b) => a.partIndex - b.partIndex);
+                        for (const part of sortedParts) {
+                            const partMsgs = await client.getMessages("me", { ids: [part.telegramMessageId] });
+                            if (partMsgs && partMsgs[0]) {
+                                const partBuf = await client.downloadMedia(partMsgs[0], {});
+                                if (partBuf) {
+                                    res.write(partBuf);
+                                }
+                            }
+                        }
+                        return res.end();
+                    }
+
+                    const buf = await client.downloadMedia(msg, {});
+                    if (buf && buf.length > 0) {
+                        try {
+                            fs.writeFileSync(cachePath, buf);
+                            if (fileData.mimetype?.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif)$/i.test(fileData.name)) {
+                                fs.writeFileSync(thumbPath, buf);
+                            }
+                        } catch (e) {}
+                        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+                        return res.send(buf);
+                    }
+                    return res.status(404).send("Could not retrieve file content");
+                }
+            } else {
+                const absolutePath = path.join(__dirname, '../../..', fileData.url);
+                if (fs.existsSync(absolutePath)) {
+                    res.setHeader('Content-Type', fileData.mimetype || 'application/octet-stream');
+                    return res.sendFile(absolutePath);
+                } else {
+                    if (fs.existsSync(thumbPath)) {
+                        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+                        res.setHeader('Content-Type', 'image/jpeg');
+                        return res.sendFile(thumbPath);
+                    }
+                    return res.status(404).send("File not found on disk");
+                }
+            }
+        } catch (error) {
+            console.error("View file error:", error);
+            if (!res.headersSent) {
+                res.status(500).send(error.message);
+            }
+        } finally {
+            await this._closeClient(client);
+        }
+    };
+
+    downloadFile = async (req, res, next) => {
+        let client = null;
+        try {
+            const { fileId } = req.body;
+            const ObjectId = Methods.getObjectId();
+
+            const pipeline = [{ $match: { _id: new ObjectId(fileId) } }];
+            const fileRec = await MainDB.getmenual('tblcloud_files', new _File(), pipeline);
+
+            if (!fileRec.ResultData || fileRec.ResultData.length === 0) {
+                req.ResponseBody = { status: 404, message: "File not found" };
+                return next();
+            }
+
+            const fileData = fileRec.ResultData[0];
+
+            // Verify download permission if shared
+            const reqUserId = req.headers['uid'];
+            if (reqUserId && fileData.userId?.toString() !== reqUserId.toString()) {
+                const directShare = await MainDB.getmenual('tblcloud_shares', new _Share(), [{
+                    $match: {
+                        itemId: fileData._id,
+                        itemType: 'file',
+                        sharedWithUserId: new ObjectId(reqUserId)
+                    }
+                }]);
+                if (directShare.ResultData && directShare.ResultData.length > 0) {
+                    if (directShare.ResultData[0].canDownload === false) {
+                        return res.status(403).json({ status: 403, message: "Download permission has been disabled for this file." });
+                    }
+                } else if (fileData.parentFolderId) {
+                    const folderPerms = await ShareController._getFolderSharePermissions(fileData.parentFolderId, reqUserId);
+                    if (folderPerms && folderPerms.canDownload === false) {
+                        return res.status(403).json({ status: 403, message: "Download permission has been disabled for this file." });
+                    }
+                }
+            }
+
+            const cachePath = path.join(cacheDir, `${fileId}`);
+            const thumbPath = path.join(thumbDir, `${fileId}.jpg`);
+            const fileName = fileData.name || `${fileId}`;
+            const ext = path.extname(fileName).toLowerCase();
+            let contentType = fileData.mimetype;
+            if (!contentType || contentType === 'application/octet-stream') {
+                if (ext === '.pdf') contentType = 'application/pdf';
+                else if (['.jpg', '.jpeg'].includes(ext)) contentType = 'image/jpeg';
+                else if (ext === '.png') contentType = 'image/png';
+                else contentType = 'application/octet-stream';
+            }
+
+            // 1. ULTRA-FAST SUB-10MS INSTANT DISK CACHE FOR DOWNLOADS
+            if (fs.existsSync(cachePath)) {
+                res.setHeader('Content-Disposition', 'attachment; filename="' + encodeURIComponent(fileName) + '"');
+                res.setHeader('Content-Type', contentType);
+                if (fileData.size) res.setHeader('Content-Length', fileData.size);
+                return res.sendFile(cachePath);
+            }
+
+            if (fs.existsSync(thumbPath) && (contentType.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif)$/i.test(fileName))) {
+                res.setHeader('Content-Disposition', 'attachment; filename="' + encodeURIComponent(fileName) + '"');
+                res.setHeader('Content-Type', contentType || 'image/jpeg');
+                if (fileData.size) res.setHeader('Content-Length', fileData.size);
+                return res.sendFile(thumbPath);
+            }
+
+            if (fileData.telegramMessageId) {
+                const userid = req.headers['uid'] || fileData.userId?.toString();
+                client = await this._getTelegramClient(userid);
+                
+                try {
+                    res.setHeader('Content-Disposition', 'attachment; filename="' + encodeURIComponent(fileName) + '"');
+                    res.setHeader('Content-Type', contentType);
+                    if (fileData.size) {
+                        res.setHeader('Content-Length', fileData.size);
+                    }
+
+                    if (fileData.isSplit && Array.isArray(fileData.parts) && fileData.parts.length > 0) {
+                        const sortedParts = [...fileData.parts].sort((a, b) => a.partIndex - b.partIndex);
+                        for (const part of sortedParts) {
+                            const messages = await client.getMessages("me", { ids: [part.telegramMessageId] });
+                            if (messages && messages[0]) {
+                                const partBuffer = await client.downloadMedia(messages[0], {});
+                                if (partBuffer) {
+                                    res.write(partBuffer);
+                                }
+                            }
+                        }
+                        return res.end();
+                    } else {
+                        const messages = await client.getMessages("me", { ids: [fileData.telegramMessageId] });
+                        if (messages && messages.length > 0 && messages[0]) {
+                            const buffer = await client.downloadMedia(messages[0], {});
+                            if (buffer && buffer.length > 0) {
+                                try {
+                                    fs.writeFileSync(cachePath, buffer);
+                                    if (fileData.mimetype?.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif)$/i.test(fileData.name)) {
+                                        fs.writeFileSync(thumbPath, buffer);
+                                    }
+                                } catch (_) {}
+                            }
+                            return res.send(buffer);
+                        } else {
+                            req.ResponseBody = { status: 404, message: "File not found on Telegram." };
+                            return next();
+                        }
+                    }
+                } finally {
+                    await this._closeClient(client);
+                    client = null;
+                }
+            } else {
+                // Fallback for legacy files
+                const absolutePath = path.join(__dirname, '../../..', fileData.url);
+                res.download(absolutePath, fileData.name);
+            }
+        } catch (error) {
+            console.error("Download error:", error);
+            req.ResponseBody = { status: 500, message: error.message };
+            next();
+        } finally {
+            await this._closeClient(client);
+        }
+    };
+
+    toggleStar = async (req, res, next) => {
+        try {
+            const { itemId, type, isStarred } = req.body;
+            const userid = req.headers['uid'];
+            const ObjectId = Methods.getObjectId();
+
+            const collectionName = type === 'file' ? 'tblcloud_files' : 'tblcloud_folders';
+            const schemaObj = type === 'file' ? new _File() : new _Folder();
+
+            const result = await MainDB.Update(
+                collectionName,
+                schemaObj,
+                [
+                    { _id: new ObjectId(itemId), userId: new ObjectId(userid) },
+                    { $set: { isStarred: isStarred ? 1 : 0 } }
+                ]
+            );
+
+            req.ResponseBody = { status: 200, message: `Item ${isStarred ? 'starred' : 'unstarred'} successfully`, data: result.data };
+            next();
+        } catch (error) {
+            console.error(error);
+            req.ResponseBody = { status: 500, message: error.message };
+            next();
+        }
+    };
+
+    moveFile = async (req, res, next) => {
+        try {
+            const ObjectId = Methods.getObjectId();
+            const userid = req.headers.uid || req.userauth?.data?.uid;
+            const { fileId, targetParentFolderId } = req.body;
+
+            const isValidTarget = targetParentFolderId && targetParentFolderId !== 'ROOT' && targetParentFolderId !== 'null' && targetParentFolderId !== 'undefined';
+            const targetObjectId = isValidTarget ? new ObjectId(targetParentFolderId) : null;
+
+            const updateResp = await MainDB.Update(
+                "tblcloud_files",
+                new _File(),
+                [
+                    { _id: new ObjectId(fileId), userId: new ObjectId(userid) },
+                    { $set: { parentFolderId: targetObjectId } }
+                ]
+            );
+
+            req.ResponseBody = { status: 200, message: "File moved successfully", data: updateResp.data };
+            next();
+        } catch (error) {
+            console.error("Move file error:", error);
+            req.ResponseBody = { status: 500, message: error.message };
+            next();
+        }
+    };
+
+    getStarred = async (req, res, next) => {
+        try {
+            const userid = req.headers['uid'];
+            const ObjectId = Methods.getObjectId();
+
+            const folderPipeline = [
+                { $match: { userId: new ObjectId(userid), isDeleted: 0, isStarred: 1 } },
+                { $sort: { createdAt: -1 } }
+            ];
+            const folders = await MainDB.getmenual("tblcloud_folders", new _Folder(), folderPipeline);
+
+            const filePipeline = [
+                { $match: { userId: new ObjectId(userid), isDeleted: 0, isStarred: 1 } },
+                { $sort: { createdAt: -1 } }
+            ];
+            const files = await MainDB.getmenual("tblcloud_files", new _File(), filePipeline);
+
+            req.ResponseBody = {
+                status: 200,
+                message: "Fetched starred items",
+                data: {
+                    folders: folders.ResultData || [],
+                    files: files.ResultData || []
+                }
+            };
+            next();
+        } catch (error) {
+            console.error(error);
+            req.ResponseBody = { status: 500, message: error.message };
+            next();
+        }
+    };
+
+    deleteFile = async (req, res, next) => {
+        try {
+            const { fileId } = req.body;
+            const userid = req.headers['uid'];
+            const ObjectId = Methods.getObjectId();
+
+            const result = await MainDB.Update(
+                "tblcloud_files",
+                new _File(),
+                [
+                    { _id: new ObjectId(fileId), userId: new ObjectId(userid) },
+                    { $set: { isDeleted: 1, deletedAt: new Date() } }
+                ]
+            );
+
+            req.ResponseBody = { status: 200, message: "File moved to bin", data: result.data };
+            next();
+        } catch (error) {
+            req.ResponseBody = { status: 500, message: error.message };
+            next();
+        }
+    };
+
+    recoverFile = async (req, res, next) => {
+        try {
+            const { fileId } = req.body;
+            const userid = req.headers['uid'];
+            const ObjectId = Methods.getObjectId();
+
+            const result = await MainDB.Update(
+                "tblcloud_files",
+                new _File(),
+                [
+                    { _id: new ObjectId(fileId), userId: new ObjectId(userid) },
+                    { $set: { isDeleted: 0, deletedAt: null } }
+                ]
+            );
+
+            req.ResponseBody = { status: 200, message: "File recovered", data: result.data };
+            next();
+        } catch (error) {
+            req.ResponseBody = { status: 500, message: error.message };
+            next();
+        }
+    };
+
+    permanentDeleteFile = async (req, res, next) => {
+        try {
+            const { fileId } = req.body;
+            const userid = req.headers['uid'];
+            const ObjectId = Methods.getObjectId();
+
+            const fileRec = await MainDB.getmenual('tblcloud_files', new _File(), [{ $match: { _id: new ObjectId(fileId) } }]);
+            if (fileRec.ResultData && fileRec.ResultData.length > 0) {
+                const fileItem = fileRec.ResultData[0];
+                if (fileItem.telegramMessageId) {
+                    try {
+                        const client = await this._getTelegramClient(userid);
+                        try {
+                            const msgIds = [];
+                            if (fileItem.isSplit && Array.isArray(fileItem.parts) && fileItem.parts.length > 0) {
+                                for (const p of fileItem.parts) {
+                                    if (p.telegramMessageId) msgIds.push(p.telegramMessageId);
+                                }
+                            }
+                            if (fileItem.telegramMessageId && !msgIds.includes(fileItem.telegramMessageId)) {
+                                msgIds.push(fileItem.telegramMessageId);
+                            }
+                            if (msgIds.length > 0) {
+                                await client.deleteMessages("me", msgIds, { revoke: true });
+                            }
+                        } finally {
+                            await this._closeClient(client);
+                        }
+                    } catch (e) {
+                        console.error("Failed to delete from Telegram:", e);
+                    }
+                }
+                const thumbPath = path.join(thumbDir, `${fileId}.jpg`);
+                if (fs.existsSync(thumbPath)) {
+                    try { fs.unlinkSync(thumbPath); } catch (_) {}
+                }
+                const filePath = path.join(__dirname, '../../..', fileItem.url);
+                if (fs.existsSync(filePath)) {
+                    try {
+                        fs.unlinkSync(filePath);
+                    } catch (e) {}
+                }
+            }
+
+            const result = await MainDB.Delete(
+                "tblcloud_files",
+                new _File(),
+                { _id: new ObjectId(fileId), userId: new ObjectId(userid) }
+            );
+
+            req.ResponseBody = { status: 200, message: "File permanently deleted", data: result };
+            next();
+        } catch (error) {
+            console.error(error);
+            req.ResponseBody = { status: 500, message: error.message };
+            next();
+        }
+    };
+
+    getUploadProgress = async (req, res, next) => {
+        try {
+            const uploadId = req.params.uploadId || req.query.uploadId;
+            const data = uploadProgressMap.get(uploadId) || { progress: 0, stage: 'waiting' };
+            req.ResponseBody = { status: 200, message: "Progress fetched", data };
+            next();
+        } catch (error) {
+            req.ResponseBody = { status: 500, message: error.message };
+            next();
+        }
+    };
+
+    cancelUpload = async (req, res, next) => {
+        try {
+            const uploadId = req.params.uploadId || req.body?.uploadId;
+            if (uploadId && uploadProgressMap.has(uploadId)) {
+                uploadProgressMap.set(uploadId, { ...uploadProgressMap.get(uploadId), canceled: true });
+                emitSocketUpdate({
+                    uploadId,
+                    status: 'cancelled',
+                    stage: 'cancelled',
+                    stageText: 'Cancelled'
+                });
+            }
+            req.ResponseBody = { status: 200, message: "Upload canceled" };
+            next();
+        } catch (error) {
+            req.ResponseBody = { status: 500, message: error.message };
+            next();
+        }
+    };
+}
+
+export default new FileController();
