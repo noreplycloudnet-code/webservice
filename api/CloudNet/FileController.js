@@ -51,7 +51,8 @@ const TELEGRAM_SAFE_CHUNK_SIZE = 1500 * 1024 * 1024;
 function emitSocketUpdate(data) {
     try {
         const payload = JSON.stringify({ event: 'upload-progress', uploadId: data.uploadId, data });
-        fetch('http://localhost:5001/api/broadcast', {
+        const socketUrl = (Config.socketurl).replace(/\/+$/, '');
+        fetch(`${socketUrl}/api/broadcast`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: payload

@@ -1035,11 +1035,34 @@ class Methods {
     
                 await client.connect();
     
-                const result = await client.sendCode(
-                    { apiId: Config.TelegramApiId, apiHash: Config.TelegramApiHash },
-                    phoneNumber
-                );
-    
+                const invokeSendCode = async () => {
+                    return await client.invoke(new Api.auth.SendCode({
+                        phoneNumber,
+                        apiId: Config.TelegramApiId,
+                        apiHash: Config.TelegramApiHash,
+                        settings: new Api.CodeSettings({}),
+                    }));
+                };
+
+                let result;
+                try {
+                    result = await invokeSendCode();
+                } catch (err) {
+                    if (err.errorMessage === "AUTH_RESTART") {
+                        result = await invokeSendCode();
+                    } else {
+                        throw err;
+                    }
+                }
+
+                if (result instanceof Api.auth.SentCodeSuccess) {
+                    throw new Error("logged in right after sending the code");
+                }
+
+                const codeLength = typeof result.type?.length === "number" && result.type.length > 0
+                    ? result.type.length
+                    : 6;
+
                 this.pendingClients.set(phoneNumber, client);
     
                 // Auto-cleanup to prevent background disconnect/AUTH_KEY_UNREGISTERED crashes
@@ -1060,7 +1083,8 @@ class Methods {
     
                 resultPayload = {
                     phoneCodeHash: result.phoneCodeHash,
-                    isCodeViaApp: result.isCodeViaApp
+                    isCodeViaApp: result.type instanceof Api.auth.SentCodeTypeApp,
+                    codeLength
                 };
                 success = true;
                 return resultPayload;

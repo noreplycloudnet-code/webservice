@@ -4,6 +4,7 @@ class Config {
         constructor() {
                 this.port = process.env.PORT;
                 this.endpointv1 = "/cloudnet/v1";
+                this.socketurl = "https://socket-cloudnet.onrender.com";
                 this.servermode = Servermode; // prod - Live | uat - test | dev = dev
                 this.dataencryption = false;
                 this.tokenkey = process.env.TOKEN_KEY;
