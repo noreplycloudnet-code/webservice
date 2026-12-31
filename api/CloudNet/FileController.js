@@ -7,6 +7,7 @@ import _TelegramSession from "../../model/TelegramSession.js";
 import { TelegramClient, Api } from "telegram";
 import { CustomFile } from "telegram/client/uploads.js";
 import { StringSession } from "telegram/sessions/index.js";
+import { readBigIntFromBuffer, generateRandomBytes } from "telegram/Helpers.js";
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -19,6 +20,7 @@ const thumbDir = path.join(uploadDir, 'thumbnails');
 const cacheDir = path.join(uploadDir, 'cache');
 
 export const uploadProgressMap = new Map();
+const chunkedUploads = new Map(); // uploadId -> session metadata (0 bytes on disk)
 const activeTelegramClients = new Map(); // userid -> { client, lastUsed }
 
 if (!fs.existsSync(uploadDir)) {
@@ -45,12 +47,65 @@ setInterval(() => {
     }
 }, 60 * 1000);
 
-// 1.5 GB per chunk (under Telegram's 2000 MB single file limit and within 3000 parts)
+// 1.5 GB per chunk (3000 × 512 KB = 150 × 10 MB; under Telegram's 2000 MB single file limit)
 const TELEGRAM_SAFE_CHUNK_SIZE = 1500 * 1024 * 1024;
+const MT_PART_SIZE = 512 * 1024; // 512 KB — Telegram max MTProto part size
+const HTTP_CHUNK_SIZE = 10 * 1024 * 1024; // 10 MB (exact multiple of 512 KB & exact divisor of 1.5 GB)
+const LARGE_FILE_THRESHOLD = 10 * 1024 * 1024; // Telegram uses SaveBigFilePart above 10 MB
+const MT_UPLOAD_CONCURRENCY = 8; // Parallel 512 KB slices per chunk (sliding window, no batch stalls)
+const MT_SENDER_POOL_SIZE = 4; // Parallel MTProto TCP connections per chunked upload session
+const SOCKET_EMIT_INTERVAL_MS = 500; // Throttle Socket.IO broadcast POSTs to avoid flooding Render
+const MAX_LOCAL_CACHE_SIZE = 25 * 1024 * 1024; // Only cache files <= 25 MB locally to avoid ENOSPC
 
-function emitSocketUpdate(data) {
+const lastSocketEmitMap = new Map(); // uploadId -> timestamp
+
+// Clean up abandoned chunked upload sessions after 2 hours
+setInterval(async () => {
+    const now = Date.now();
+    for (const [id, session] of chunkedUploads.entries()) {
+        if (now - session.lastActivity > 2 * 60 * 60 * 1000) {
+            chunkedUploads.delete(id);
+            uploadProgressMap.delete(id);
+            lastSocketEmitMap.delete(id);
+            await cleanupSessionSenders(session);
+            const msgIds = Array.from(session.parts.values())
+                .map(p => p.telegramMessageId)
+                .filter(Boolean);
+            if (msgIds.length > 0 && session.client && !session.client._destroyed) {
+                try {
+                    await session.client.deleteMessages("me", msgIds, { revoke: true });
+                } catch (_) {}
+            }
+        }
+    }
+}, 5 * 60 * 1000);
+
+async function cleanupSessionSenders(session) {
+    if (!session || !Array.isArray(session.senders) || session.senders.length === 0) return;
+    const senders = session.senders;
+    session.senders = [];
+    for (const sender of senders) {
+        if (sender && sender !== session.client?._sender) {
+            try {
+                await sender.disconnect();
+            } catch (_) {}
+        }
+    }
+}
+
+function emitSocketUpdate(data, force = false) {
     try {
-        const payload = JSON.stringify({ event: 'upload-progress', uploadId: data.uploadId, data });
+        const uploadId = data.uploadId;
+        if (uploadId && !force && data.status === 'uploading') {
+            const now = Date.now();
+            const last = lastSocketEmitMap.get(uploadId) || 0;
+            if (now - last < SOCKET_EMIT_INTERVAL_MS) return;
+            lastSocketEmitMap.set(uploadId, now);
+        } else if (uploadId && data.status !== 'uploading') {
+            lastSocketEmitMap.delete(uploadId);
+        }
+
+        const payload = JSON.stringify({ event: 'upload-progress', uploadId, data });
         const socketUrl = (Config.socketurl).replace(/\/+$/, '');
         fetch(`${socketUrl}/api/broadcast`, {
             method: 'POST',
@@ -111,7 +166,7 @@ class FileController {
                         file: customFile,
                         caption: isSplit ? `${originalFileName} (Part ${partIndex}/${totalParts})` : originalFileName,
                         forceDocument: true,
-                        workers: 1,
+                        workers: MT_UPLOAD_CONCURRENCY,
                         progressCallback: (partProgress) => {
                             if (uploadId) {
                                 const tracker = uploadProgressMap.get(uploadId);
@@ -301,11 +356,13 @@ class FileController {
                     const dbRes = await MainDB.executedata('i', new _File(), 'tblcloud_files', fileData, false);
                     if (dbRes.status === 200) {
                         savedFiles.push(dbRes.data);
-                        // 1. Cache full file locally for instant sub-10ms downloads & previews
-                        try {
-                            fs.copyFileSync(savePath, path.join(cacheDir, `${dbRes.data._id}`));
-                        } catch (e) {
-                            console.error("Failed to cache full file:", e);
+                        // 1. Cache full file locally only if small (<= 25 MB) to prevent ENOSPC
+                        if (file.size <= MAX_LOCAL_CACHE_SIZE) {
+                            try {
+                                fs.copyFileSync(savePath, path.join(cacheDir, `${dbRes.data._id}`));
+                            } catch (e) {
+                                console.error("Failed to cache full file:", e);
+                            }
                         }
                         // 2. Cache thumbnail locally if image for instant rendering
                         if (file.mimetype?.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif)$/i.test(file.name)) {
@@ -481,9 +538,11 @@ class FileController {
 
                     const dbRes = await MainDB.executedata('i', new _File(), 'tblcloud_files', fileData, false);
                     if (dbRes.status === 200) {
-                        try {
-                            fs.copyFileSync(savePath, path.join(cacheDir, `${dbRes.data._id}`));
-                        } catch (e) {}
+                        if (file.size <= MAX_LOCAL_CACHE_SIZE) {
+                            try {
+                                fs.copyFileSync(savePath, path.join(cacheDir, `${dbRes.data._id}`));
+                            } catch (e) {}
+                        }
                         if (file.mimetype?.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif)$/i.test(filename)) {
                             try {
                                 fs.copyFileSync(savePath, path.join(thumbDir, `${dbRes.data._id}.jpg`));
@@ -1052,6 +1111,455 @@ class FileController {
         }
     };
 
+    initChunkedUpload = async (req, res, next) => {
+        try {
+            const userid = req.headers['uid'];
+            const { uploadId, name, mimetype = 'application/octet-stream', size, parentFolderId } = req.body || {};
+            const fileSize = Number(size);
+            const ObjectId = Methods.getObjectId();
+
+            if (!uploadId || !name) {
+                req.ResponseBody = { status: 400, message: "uploadId and file name are required." };
+                return next();
+            }
+            if (!Number.isFinite(fileSize) || fileSize <= 0) {
+                req.ResponseBody = { status: 400, message: `File '${name}' is empty (0 bytes). Empty files cannot be uploaded to Telegram.` };
+                return next();
+            }
+
+            const normalizedParentId = (!parentFolderId || parentFolderId === 'null') ? null : parentFolderId;
+
+            // Check upload permission if uploading into a shared folder
+            let effectiveOwnerId = userid;
+            if (normalizedParentId) {
+                const parentFolderResp = await MainDB.getmenual('tblcloud_folders', new _Folder(), [{
+                    $match: { _id: new ObjectId(normalizedParentId), isDeleted: 0 }
+                }]);
+                if (parentFolderResp.ResultData && parentFolderResp.ResultData.length > 0) {
+                    const parentFolder = parentFolderResp.ResultData[0];
+                    if (parentFolder.userId?.toString() !== userid.toString()) {
+                        const folderPerms = await ShareController._getFolderSharePermissions(normalizedParentId, userid);
+                        if (!folderPerms || folderPerms.canUpload !== true) {
+                            req.ResponseBody = { status: 403, message: "Upload permission has not been granted for this shared folder." };
+                            return next();
+                        }
+                        effectiveOwnerId = parentFolder.userId;
+                    }
+                }
+            }
+
+            const client = await this._getTelegramClient(userid);
+            const isSplit = fileSize > TELEGRAM_SAFE_CHUNK_SIZE;
+            const totalParts = isSplit ? Math.ceil(fileSize / TELEGRAM_SAFE_CHUNK_SIZE) : 1;
+
+            const parts = new Map();
+            for (let partIndex = 1; partIndex <= totalParts; partIndex++) {
+                const start = (partIndex - 1) * TELEGRAM_SAFE_CHUNK_SIZE;
+                const end = Math.min(fileSize, partIndex * TELEGRAM_SAFE_CHUNK_SIZE);
+                const partSize = end - start;
+                const partCaption = isSplit ? `${name}.part${partIndex}` : name;
+                parts.set(partIndex, {
+                    partIndex,
+                    partSize,
+                    partCaption,
+                    isLarge: partSize > LARGE_FILE_THRESHOLD,
+                    fileId: readBigIntFromBuffer(generateRandomBytes(8), true, true),
+                    mtPartCount: Math.ceil(partSize / MT_PART_SIZE),
+                    uploadedParts: new Set(),
+                    committed: false,
+                    committing: false,
+                    commitPromise: null,
+                    telegramMessageId: null
+                });
+            }
+
+            const session = {
+                uploadId,
+                userid: String(userid),
+                effectiveOwnerId: String(effectiveOwnerId),
+                parentFolderId: normalizedParentId,
+                name,
+                mimetype,
+                size: fileSize,
+                isSplit,
+                totalParts,
+                parts,
+                uploadedBytes: 0,
+                canceled: false,
+                client,
+                senders: [],
+                senderRr: 0,
+                senderPoolPromise: null,
+                lastActivity: Date.now()
+            };
+
+            chunkedUploads.set(uploadId, session);
+            uploadProgressMap.set(uploadId, { progress: 0, stage: 'telegram', status: 'uploading' });
+
+            req.ResponseBody = {
+                status: 200,
+                message: "Chunked upload initialized",
+                data: {
+                    uploadId,
+                    httpChunkSize: HTTP_CHUNK_SIZE,
+                    tgPartSize: TELEGRAM_SAFE_CHUNK_SIZE,
+                    mtPartSize: MT_PART_SIZE,
+                    totalParts,
+                    isSplit
+                }
+            };
+            next();
+        } catch (error) {
+            console.error("Init chunked upload error:", error?.message || error);
+            const errStr = error?.message || "";
+            const isTgMissing = errStr.includes("Telegram account not linked") || errStr.includes("session expired");
+            req.ResponseBody = {
+                status: isTgMissing ? 400 : 500,
+                message: error.message || "Failed to initialize upload",
+                telegramConnected: !isTgMissing
+            };
+            next();
+        }
+    };
+
+    async _ensureUploadSenders(session, client) {
+        if (session.senders.length >= MT_SENDER_POOL_SIZE) return session.senders;
+        if (session.senderPoolPromise) return session.senderPoolPromise;
+
+        session.senderPoolPromise = (async () => {
+            const dcId = client.session.dcId;
+            const primary = await client.getSender(dcId);
+            if (primary && !session.senders.includes(primary)) {
+                session.senders.push(primary);
+            }
+
+            // Open parallel TCP senders to the same DC to bypass single-socket throughput caps
+            const needed = Math.max(0, MT_SENDER_POOL_SIZE - session.senders.length);
+            if (needed > 0 && typeof client._createExportedSender === 'function' && typeof client._connectSender === 'function') {
+                const extras = await Promise.allSettled(
+                    Array.from({ length: needed }, async () => {
+                        const s = client._createExportedSender(dcId);
+                        return await client._connectSender(s, dcId);
+                    })
+                );
+                for (const result of extras) {
+                    if (result.status === 'fulfilled' && result.value) {
+                        session.senders.push(result.value);
+                    }
+                }
+            }
+            return session.senders;
+        })().finally(() => {
+            session.senderPoolPromise = null;
+        });
+
+        return session.senderPoolPromise;
+    }
+
+    uploadChunk = async (req, res, next) => {
+        const uploadId = req.headers['x-upload-id'];
+        const partIndex = Number(req.headers['x-part-index']);
+        const chunkOffset = Number(req.headers['x-chunk-offset']);
+        try {
+            const userid = String(req.headers['uid']);
+            const session = chunkedUploads.get(uploadId);
+
+            if (!session) {
+                req.ResponseBody = { status: 404, message: "Upload session not found or expired." };
+                return next();
+            }
+            if (session.userid !== userid) {
+                req.ResponseBody = { status: 403, message: "Unauthorized upload session." };
+                return next();
+            }
+            if (session.canceled) {
+                req.ResponseBody = { status: 499, message: "USER_CANCELED" };
+                return next();
+            }
+
+            const partState = session.parts.get(partIndex);
+            if (!partState) {
+                req.ResponseBody = { status: 400, message: `Invalid part index: ${partIndex}` };
+                return next();
+            }
+
+            const chunkBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+            if (chunkBuffer.length === 0) {
+                req.ResponseBody = { status: 400, message: "Empty chunk payload." };
+                return next();
+            }
+            if (!Number.isFinite(chunkOffset) || chunkOffset < 0 || chunkOffset % MT_PART_SIZE !== 0) {
+                req.ResponseBody = { status: 400, message: "Chunk offset must be a multiple of 512 KB." };
+                return next();
+            }
+
+            session.lastActivity = Date.now();
+            const client = await this._getTelegramClient(userid);
+            session.client = client;
+
+            // Reuse parallel MTProto TCP sender pool (up to 4 connections)
+            const senders = await this._ensureUploadSenders(session, client);
+            const pickSender = async () => {
+                if (senders.length > 0) {
+                    const candidate = senders[session.senderRr++ % senders.length];
+                    if (candidate && candidate.isConnected()) return candidate;
+                }
+                return await client.getSender(client.session.dcId);
+            };
+
+            // Slice the HTTP chunk into 512 KB MTProto parts (kept strictly in RAM)
+            const slices = [];
+            for (let localOff = 0; localOff < chunkBuffer.length; localOff += MT_PART_SIZE) {
+                const sliceEnd = Math.min(localOff + MT_PART_SIZE, chunkBuffer.length);
+                const filePart = (chunkOffset + localOff) / MT_PART_SIZE;
+                slices.push({
+                    filePart,
+                    bytes: chunkBuffer.subarray(localOff, sliceEnd)
+                });
+            }
+
+            const fileLabel = session.isSplit ? `${session.name} (Part ${partIndex}/${session.totalParts})` : session.name;
+
+            const uploadSlice = async ({ filePart, bytes }) => {
+                while (true) {
+                    if (session.canceled || uploadProgressMap.get(uploadId)?.canceled) {
+                        session.canceled = true;
+                        throw new Error("USER_CANCELED");
+                    }
+                    let sender;
+                    try {
+                        sender = await pickSender();
+                        await sender.send(partState.isLarge
+                            ? new Api.upload.SaveBigFilePart({
+                                fileId: partState.fileId,
+                                filePart,
+                                fileTotalParts: partState.mtPartCount,
+                                bytes
+                            })
+                            : new Api.upload.SaveFilePart({
+                                fileId: partState.fileId,
+                                filePart,
+                                bytes
+                            })
+                        );
+                    } catch (err) {
+                        if (err?.seconds) {
+                            await new Promise(r => setTimeout(r, err.seconds * 1000));
+                            continue;
+                        }
+                        if (sender && !sender.isConnected()) {
+                            await new Promise(r => setTimeout(r, 500));
+                            continue;
+                        }
+                        throw err;
+                    }
+
+                    // Track unique parts so retries never double-count progress
+                    if (!partState.uploadedParts.has(filePart)) {
+                        partState.uploadedParts.add(filePart);
+                        session.uploadedBytes += bytes.length;
+                    }
+
+                    const progress = Math.min(99, Math.round((session.uploadedBytes / session.size) * 100));
+                    uploadProgressMap.set(uploadId, {
+                        progress,
+                        stage: 'telegram',
+                        fileName: fileLabel
+                    });
+                    emitSocketUpdate({
+                        uploadId,
+                        progress,
+                        stage: 'telegram',
+                        fileName: fileLabel,
+                        status: 'uploading'
+                    });
+                    break;
+                }
+            };
+
+            // Sliding-window concurrency pool: no batch barrier stalls
+            let nextIdx = 0;
+            let sliceError = null;
+            const workerCount = Math.min(MT_UPLOAD_CONCURRENCY, slices.length);
+            const runWorker = async () => {
+                while (!sliceError) {
+                    const idx = nextIdx++;
+                    if (idx >= slices.length) break;
+                    try {
+                        await uploadSlice(slices[idx]);
+                    } catch (err) {
+                        sliceError = err;
+                        break;
+                    }
+                }
+            };
+            await Promise.all(Array.from({ length: workerCount }, runWorker));
+            if (sliceError) throw sliceError;
+
+            // If all 512 KB slices for this Telegram part are done, commit it to Saved Messages
+            if (partState.uploadedParts.size === partState.mtPartCount && !partState.committed && !partState.committing) {
+                partState.committing = true;
+                partState.commitPromise = (async () => {
+                    if (session.canceled) throw new Error("USER_CANCELED");
+                    const inputFile = partState.isLarge
+                        ? new Api.InputFileBig({
+                            id: partState.fileId,
+                            parts: partState.mtPartCount,
+                            name: partState.partCaption
+                        })
+                        : new Api.InputFile({
+                            id: partState.fileId,
+                            parts: partState.mtPartCount,
+                            name: partState.partCaption,
+                            md5Checksum: ""
+                        });
+
+                    const tgRes = await client.sendFile("me", {
+                        file: inputFile,
+                        caption: session.isSplit ? `${session.name} (Part ${partIndex}/${session.totalParts})` : session.name,
+                        forceDocument: true
+                    });
+
+                    partState.telegramMessageId = tgRes.id;
+                    partState.committed = true;
+                })();
+                partState.commitPromise.catch(() => {
+                    partState.committing = false;
+                });
+            }
+
+            if (partState.commitPromise) {
+                await partState.commitPromise;
+            }
+
+            req.ResponseBody = {
+                status: 200,
+                message: "Chunk uploaded",
+                data: {
+                    partIndex,
+                    uploadedBytes: session.uploadedBytes,
+                    progress: Math.min(99, Math.round((session.uploadedBytes / session.size) * 100)),
+                    partCommitted: partState.committed
+                }
+            };
+            next();
+        } catch (error) {
+            if (error?.message === "USER_CANCELED") {
+                req.ResponseBody = { status: 499, message: "USER_CANCELED" };
+                return next();
+            }
+            console.error("Upload chunk error:", error?.message || error);
+            req.ResponseBody = {
+                status: 500,
+                message: error.message || "Failed to upload chunk"
+            };
+            next();
+        }
+    };
+
+    completeChunkedUpload = async (req, res, next) => {
+        try {
+            const userid = String(req.headers['uid']);
+            const { uploadId } = req.body || {};
+            const session = chunkedUploads.get(uploadId);
+            const ObjectId = Methods.getObjectId();
+
+            if (!session) {
+                req.ResponseBody = { status: 404, message: "Upload session not found or expired." };
+                return next();
+            }
+            if (session.userid !== userid) {
+                req.ResponseBody = { status: 403, message: "Unauthorized upload session." };
+                return next();
+            }
+            if (session.canceled) {
+                req.ResponseBody = { status: 499, message: "USER_CANCELED" };
+                return next();
+            }
+
+            // Await any in-flight part commits and verify all parts are committed
+            const sortedParts = Array.from(session.parts.values()).sort((a, b) => a.partIndex - b.partIndex);
+            const uploadedParts = [];
+            for (const part of sortedParts) {
+                if (part.commitPromise) {
+                    await part.commitPromise;
+                }
+                if (!part.committed || !part.telegramMessageId) {
+                    req.ResponseBody = {
+                        status: 400,
+                        message: `Part ${part.partIndex}/${session.totalParts} is incomplete (${part.uploadedParts.size}/${part.mtPartCount} slices uploaded).`
+                    };
+                    return next();
+                }
+                uploadedParts.push({
+                    partIndex: part.partIndex,
+                    totalParts: session.totalParts,
+                    telegramMessageId: part.telegramMessageId,
+                    size: part.partSize
+                });
+            }
+
+            const fileData = {
+                name: session.name,
+                originalName: session.name,
+                mimetype: session.mimetype,
+                size: session.size,
+                url: `/telegram/${uploadedParts[0].telegramMessageId}`,
+                telegramMessageId: uploadedParts[0].telegramMessageId,
+                isSplit: session.isSplit,
+                totalParts: session.totalParts,
+                parts: uploadedParts,
+                parentFolderId: session.parentFolderId ? new ObjectId(session.parentFolderId) : null,
+                userId: new ObjectId(session.effectiveOwnerId),
+                uploadedByUserId: new ObjectId(session.userid),
+                isDeleted: 0,
+                isStarred: 0
+            };
+
+            const dbRes = await MainDB.executedata('i', new _File(), 'tblcloud_files', fileData, false);
+            chunkedUploads.delete(uploadId);
+            await cleanupSessionSenders(session);
+
+            if (dbRes.status !== 200) {
+                // Clean up committed Telegram messages if DB insert failed
+                try {
+                    const msgIds = uploadedParts.map(p => p.telegramMessageId);
+                    await session.client.deleteMessages("me", msgIds, { revoke: true });
+                } catch (_) {}
+                req.ResponseBody = { status: 500, message: dbRes.message || "Failed to save file metadata." };
+                return next();
+            }
+
+            uploadProgressMap.set(uploadId, { progress: 100, stage: 'completed' });
+            emitSocketUpdate({
+                uploadId,
+                progress: 100,
+                stage: 'completed',
+                status: 'completed'
+            });
+            setTimeout(() => uploadProgressMap.delete(uploadId), 30000);
+
+            req.ResponseBody = {
+                status: 200,
+                message: "File uploaded successfully to your Telegram Saved Messages",
+                data: [dbRes.data]
+            };
+            next();
+        } catch (error) {
+            console.error("Complete chunked upload error:", error?.message || error);
+            const uploadId = req.body?.uploadId;
+            if (uploadId) {
+                emitSocketUpdate({
+                    uploadId,
+                    status: 'failed',
+                    error: error.message
+                });
+            }
+            req.ResponseBody = { status: 500, message: error.message || "Failed to finalize upload" };
+            next();
+        }
+    };
+
     getUploadProgress = async (req, res, next) => {
         try {
             const uploadId = req.params.uploadId || req.query.uploadId;
@@ -1067,8 +1575,24 @@ class FileController {
     cancelUpload = async (req, res, next) => {
         try {
             const uploadId = req.params.uploadId || req.body?.uploadId;
-            if (uploadId && uploadProgressMap.has(uploadId)) {
-                uploadProgressMap.set(uploadId, { ...uploadProgressMap.get(uploadId), canceled: true });
+            if (uploadId) {
+                if (uploadProgressMap.has(uploadId)) {
+                    uploadProgressMap.set(uploadId, { ...uploadProgressMap.get(uploadId), canceled: true });
+                }
+                const session = chunkedUploads.get(uploadId);
+                if (session) {
+                    session.canceled = true;
+                    chunkedUploads.delete(uploadId);
+                    await cleanupSessionSenders(session);
+                    const msgIds = Array.from(session.parts.values())
+                        .map(p => p.telegramMessageId)
+                        .filter(Boolean);
+                    if (msgIds.length > 0 && session.client && !session.client._destroyed) {
+                        try {
+                            await session.client.deleteMessages("me", msgIds, { revoke: true });
+                        } catch (_) {}
+                    }
+                }
                 emitSocketUpdate({
                     uploadId,
                     status: 'cancelled',

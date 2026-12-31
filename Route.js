@@ -52,7 +52,11 @@ router.delete(Config.endpointv1 + "/cloudnet/trash/delete", authRequired, Folder
 // Files & Favorites
 import FileController from "./api/CloudNet/FileController.js";
 router.get(Config.endpointv1 + "/cloudnet/files/view/:fileId", authOptional, FileController.viewFile);
+const rawChunkParser = express.raw({ type: 'application/octet-stream', limit: '15mb' });
 router.post(Config.endpointv1 + "/cloudnet/files/upload", authRequired, FileController.uploadFile, sendResponse);
+router.post(Config.endpointv1 + "/cloudnet/files/upload/init", authRequired, FileController.initChunkedUpload, sendResponse);
+router.post(Config.endpointv1 + "/cloudnet/files/upload/chunk", authRequired, rawChunkParser, FileController.uploadChunk, sendResponse);
+router.post(Config.endpointv1 + "/cloudnet/files/upload/complete", authRequired, FileController.completeChunkedUpload, sendResponse);
 router.post(Config.endpointv1 + "/cloudnet/files/upload-folder", authRequired, FileController.uploadFolder, sendResponse);
 router.get(Config.endpointv1 + "/cloudnet/files/upload-progress/:uploadId", authRequired, FileController.getUploadProgress, sendResponse);
 router.post(Config.endpointv1 + "/cloudnet/files/upload-cancel/:uploadId", authRequired, FileController.cancelUpload, sendResponse);
