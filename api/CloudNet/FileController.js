@@ -14,7 +14,7 @@ import { v4 as uuidv4 } from 'uuid';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const uploadDir = path.join(__dirname, '../../../uploads');
+const uploadDir = path.join(__dirname, '../../uploads');
 const thumbDir = path.join(uploadDir, 'thumbnails');
 const cacheDir = path.join(uploadDir, 'cache');
 

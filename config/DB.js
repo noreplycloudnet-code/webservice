@@ -55,7 +55,7 @@ class DB {
                                                 // let connectionstring = `mongodb://${this.DBUser}:${this.DBPass}@ac-l6dtefq-shard-00-00.olhncfc.mongodb.net:27017,ac-l6dtefq-shard-00-01.olhncfc.mongodb.net:27017,ac-l6dtefq-shard-00-02.olhncfc.mongodb.net:27017/${this.DBName}?ssl=true&replicaSet=atlas-pi29yd-shard-0&authSource=admin&retryWrites=true&w=majority&appName=Cloudnet`;
                                                 let connectionstring = Config.MONGODB_URI;
 
-                                                console.log("🚀 ~ DB.js:58 ~ DB ~ connectDB ~ connectionstring>>", connectionstring);
+                                                console.log("🚀 ~ DB.js:58 ~ DB ~ connectDB ~ dbName>>", this.DBName || 'cloudnet');
                                                 this.mongoose = _mongoose.createConnection(connectionstring, {
                                                         dbName: this.DBName || 'cloudnet',
                                                         retryWrites: true,

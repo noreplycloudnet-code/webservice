@@ -1,16 +1,25 @@
-import dotenv from 'dotenv';
+import 'dotenv/config';
 import express from 'express';
 import http from 'http';
 import cors from 'cors';
 import fileUpload from 'express-fileupload';
+import path from 'path';
+import os from 'os';
+import { fileURLToPath } from 'url';
 import router from './Route.js';
 import { Config } from './config/Init.js';
 
-dotenv.config();
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 const app = express();
 const server = http.createServer(app);
-const port = Config.port;
+const port = process.env.PORT || Config.port || 5000;
+
+const envOrigins = (process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map(origin => origin.trim())
+    .filter(Boolean);
 
 const allowedOrigins = [
     'http://localhost:3000',
@@ -21,7 +30,10 @@ const allowedOrigins = [
     'http://192.168.1.4:3001',
     'http://192.168.1.4:3002',
     'http://192.168.1.4:3003',
-];
+    Config.manage_moonlightcafe,
+    Config.moonlightcafe,
+    ...envOrigins,
+].filter(Boolean);
 
 app.use(cors({
     origin: function (origin, callback) {
@@ -35,22 +47,13 @@ app.use(cors({
     exposedHeaders: ['token', 'uid', 'unqkey', 'issuer', 'code']
 }));
 
-
-import path from 'path';
-import { fileURLToPath } from 'url';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-import os from 'os';
-
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 app.use(fileUpload({
     useTempFiles: true,
-    tempFileDir: path.join(__dirname, '../tmp')
+    tempFileDir: path.join(os.tmpdir(), 'cloudnet-tmp')
 }));
-app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
+app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
 app.use('/', router);
 
