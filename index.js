@@ -27,6 +27,7 @@ const allowedOrigins = [
     'http://localhost:3002',
     'http://localhost:3003',
     "https://cloud-net.noreply-cloud-net.workers.dev",
+    'https://manage.dashboard-cloud-net.workers.dev/',
     'http://192.168.1.4:3000',
     'http://192.168.1.4:3001',
     'http://192.168.1.4:3002',
