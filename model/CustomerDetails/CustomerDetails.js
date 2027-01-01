@@ -14,5 +14,6 @@ export default class CustomerDetails {
 
                 this.failedLoginAttempts = { type: Number, default: 0 };
                 this.lockUntil = { type: Date, default: null };
+                this.vaultPasswordHash = { type: String, default: null };
         }
 }

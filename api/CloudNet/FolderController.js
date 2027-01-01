@@ -2,8 +2,18 @@ import { MainDB, Methods } from "../../config/Init.js";
 import _Folder from "../../model/Folder.js";
 import _File from "../../model/File.js";
 import ShareController from "./ShareController.js";
+import FileController from "./FileController.js";
 import archiver from "archiver";
 import mongoose from "mongoose";
+import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const uploadDir = path.join(__dirname, '../../uploads');
+const thumbDir = path.join(uploadDir, 'thumbnails');
+const cacheDir = path.join(uploadDir, 'cache');
 
 class FolderController {
     
@@ -79,6 +89,7 @@ class FolderController {
 
             const filesMatchQuery = {
                 isDeleted: 0,
+                isHidden: { $ne: 1 },
                 parentFolderId: parentFolderId && parentFolderId !== 'null' ? new ObjectId(parentFolderId) : null
             };
             if (!parentFolderId || parentFolderId === 'null') {
@@ -326,7 +337,7 @@ class FolderController {
             const trashFiles = await MainDB.getmenual(
                 "tblcloud_files",
                 new _File(),
-                [{ $match: { userId: new ObjectId(userid), isDeleted: 1 } }]
+                [{ $match: { userId: new ObjectId(userid), isDeleted: 1, isHidden: { $ne: 1 } } }]
             );
 
             const rawFolders = trashFolders.ResultData || [];
@@ -446,6 +457,91 @@ class FolderController {
             next();
         } catch (error) {
             req.ResponseBody = { status: 500, message: "Failed to delete permanently", err: error };
+            next();
+        }
+    }
+
+    emptyBin = async (req, res, next) => {
+        try {
+            const ObjectId = Methods.getObjectId();
+            const userid = req.headers.uid;
+            const userObjectId = new ObjectId(userid);
+
+            // Fetch all non-hidden deleted files so we can also clean up Telegram messages & local cache
+            const deletedFilesResp = await MainDB.getmenual(
+                "tblcloud_files",
+                new _File(),
+                [{ $match: { userId: userObjectId, isDeleted: 1, isHidden: { $ne: 1 } } }]
+            );
+            const deletedFiles = deletedFilesResp?.ResultData || [];
+
+            // Collect Telegram message IDs (including split parts)
+            const msgIds = [];
+            for (const fileItem of deletedFiles) {
+                if (fileItem.isSplit && Array.isArray(fileItem.parts) && fileItem.parts.length > 0) {
+                    for (const p of fileItem.parts) {
+                        if (p.telegramMessageId && !msgIds.includes(p.telegramMessageId)) {
+                            msgIds.push(p.telegramMessageId);
+                        }
+                    }
+                }
+                if (fileItem.telegramMessageId && !msgIds.includes(fileItem.telegramMessageId)) {
+                    msgIds.push(fileItem.telegramMessageId);
+                }
+
+                // Clean up cached files/thumbnails
+                const thumbPath = path.join(thumbDir, `${fileItem._id}.jpg`);
+                const cachePath = path.join(cacheDir, `${fileItem._id}`);
+                if (fs.existsSync(thumbPath)) {
+                    try { fs.unlinkSync(thumbPath); } catch (_) {}
+                }
+                if (fs.existsSync(cachePath)) {
+                    try { fs.unlinkSync(cachePath); } catch (_) {}
+                }
+                if (fileItem.url && fileItem.url.startsWith('/uploads/')) {
+                    const filePath = path.join(__dirname, '../../..', fileItem.url);
+                    if (fs.existsSync(filePath)) {
+                        try { fs.unlinkSync(filePath); } catch (_) {}
+                    }
+                }
+            }
+
+            if (msgIds.length > 0) {
+                try {
+                    const client = await FileController._getTelegramClient(userid);
+                    try {
+                        // Delete in batches of 100 per Telegram API limit
+                        for (let i = 0; i < msgIds.length; i += 100) {
+                            await client.deleteMessages("me", msgIds.slice(i, i + 100), { revoke: true });
+                        }
+                    } finally {
+                        await FileController._closeClient(client);
+                    }
+                } catch (tgErr) {
+                    console.error("Failed to delete bin files from Telegram:", tgErr?.message || tgErr);
+                }
+            }
+
+            if (deletedFiles.length > 0) {
+                const fileIds = deletedFiles.map(f => f._id);
+                await MainDB.DeleteMany(
+                    "tblcloud_files",
+                    new _File(),
+                    { _id: { $in: fileIds }, userId: userObjectId }
+                );
+            }
+
+            await MainDB.DeleteMany(
+                "tblcloud_folders",
+                new _Folder(),
+                { userId: userObjectId, isDeleted: 1 }
+            );
+
+            req.ResponseBody = { status: 200, message: "Bin emptied successfully" };
+            next();
+        } catch (error) {
+            console.error("Empty bin error:", error);
+            req.ResponseBody = { status: 500, message: "Failed to empty bin", err: error };
             next();
         }
     }

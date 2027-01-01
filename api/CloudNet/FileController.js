@@ -3,6 +3,7 @@ import _File from "../../model/File.js";
 import _Folder from "../../model/Folder.js";
 import _Share from "../../model/Share.js";
 import ShareController from "./ShareController.js";
+import { verifyVaultToken } from "./VaultController.js";
 import _TelegramSession from "../../model/TelegramSession.js";
 import _UploadSession from "../../model/UploadSession.js";
 import { TelegramClient, Api } from "telegram";
@@ -725,13 +726,6 @@ class FileController {
             const thumbPath = path.join(thumbDir, `${fileId}.jpg`);
             const cachePath = path.join(cacheDir, `${fileId}`);
 
-            // If thumbnail requested and exists on disk, serve instantly (< 10ms)
-            if (isThumb && fs.existsSync(thumbPath)) {
-                res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-                res.setHeader('Content-Type', 'image/jpeg');
-                return res.sendFile(thumbPath);
-            }
-
             const ObjectId = Methods.getObjectId();
             let pipeline = [{ $match: { _id: new ObjectId(fileId) } }];
             let fileRec = await MainDB.getmenual('tblcloud_files', new _File(), pipeline);
@@ -755,6 +749,21 @@ class FileController {
             }
 
             const fileData = fileRec.ResultData[0];
+
+            // Protect hidden vault files — require valid vaultToken matching the owner
+            if (fileData.isHidden === 1) {
+                const vToken = req.headers['x-vault-token'] || req.query.vaultToken;
+                if (!verifyVaultToken(vToken, fileData.userId?.toString())) {
+                    return res.status(403).send("Hidden file requires vault unlock");
+                }
+            }
+
+            // If thumbnail requested and exists on disk, serve instantly (< 10ms)
+            if (isThumb && fs.existsSync(thumbPath)) {
+                res.setHeader('Cache-Control', fileData.isHidden === 1 ? 'private, max-age=300' : 'public, max-age=31536000, immutable');
+                res.setHeader('Content-Type', 'image/jpeg');
+                return res.sendFile(thumbPath);
+            }
             const fileName = fileData.name || `${fileId}`;
             const ext = path.extname(fileName).toLowerCase();
             let contentType = fileData.mimetype;
@@ -923,6 +932,14 @@ class FileController {
             }
 
             const fileData = fileRec.ResultData[0];
+
+            // Protect hidden vault files — require valid vaultToken matching owner
+            if (fileData.isHidden === 1) {
+                const vToken = req.headers['x-vault-token'] || req.body?.vaultToken;
+                if (!verifyVaultToken(vToken, fileData.userId?.toString())) {
+                    return res.status(403).json({ status: 403, message: "Hidden folder is locked." });
+                }
+            }
 
             // Verify download permission if shared
             const reqUserId = req.headers['uid'];
@@ -1098,7 +1115,7 @@ class FileController {
             const folders = await MainDB.getmenual("tblcloud_folders", new _Folder(), folderPipeline);
 
             const filePipeline = [
-                { $match: { userId: new ObjectId(userid), isDeleted: 0, isStarred: 1 } },
+                { $match: { userId: new ObjectId(userid), isDeleted: 0, isStarred: 1, isHidden: { $ne: 1 } } },
                 { $sort: { createdAt: -1 } }
             ];
             const files = await MainDB.getmenual("tblcloud_files", new _File(), filePipeline);

@@ -12,6 +12,8 @@ import TelegramAuthController from './api/CloudNet/TelegramAuthController.js';
 import UserController from './api/CloudNet/UserController.js';
 import FolderController from './api/CloudNet/FolderController.js';
 import ShareController from './api/CloudNet/ShareController.js';
+import VaultController from './api/CloudNet/VaultController.js';
+import CleanupController from './api/CloudNet/CleanupController.js';
 
 const Apisignup = new _Signup()
 
@@ -21,6 +23,8 @@ const authRequired = UserAuth({ required: true });
 const authOptional = UserAuth({ required: false });
 
 router.get(Config.endpointv1 + "/cloudnet/health", authOptional, CloudController.healthCheck, sendResponse);
+router.get(Config.endpointv1 + "/cloudnet/cron/cleanup-trash", CleanupController.purgeExpiredTrash, sendResponse);
+router.post(Config.endpointv1 + "/cloudnet/cron/cleanup-trash", CleanupController.purgeExpiredTrash, sendResponse);
 
 // Telegram Auth
 router.post(Config.endpointv1 + "/cloudnet/telegram/auth/sendCode", authOptional, TelegramAuthController.sendCode, sendResponse);
@@ -48,6 +52,7 @@ router.delete(Config.endpointv1 + "/cloudnet/folders/delete", authRequired, Fold
 router.get(Config.endpointv1 + "/cloudnet/trash", authRequired, FolderController.getTrash, sendResponse);
 router.post(Config.endpointv1 + "/cloudnet/trash/recover", authRequired, FolderController.recoverFolder, sendResponse);
 router.delete(Config.endpointv1 + "/cloudnet/trash/delete", authRequired, FolderController.permanentDeleteFolder, sendResponse);
+router.delete(Config.endpointv1 + "/cloudnet/trash/empty", authRequired, FolderController.emptyBin, sendResponse);
 
 // Files & Favorites
 import FileController from "./api/CloudNet/FileController.js";
@@ -76,6 +81,15 @@ router.get(Config.endpointv1 + "/cloudnet/shares/folder-contents", authRequired,
 router.get(Config.endpointv1 + "/cloudnet/shares/item-shares", authRequired, ShareController.getItemShares, sendResponse);
 router.delete(Config.endpointv1 + "/cloudnet/shares/remove", authRequired, ShareController.removeShare, sendResponse);
 router.post(Config.endpointv1 + "/cloudnet/shares/update", authRequired, ShareController.updateSharePermissions, sendResponse);
+
+// Hidden / Private Vault Routes
+router.get(Config.endpointv1 + "/cloudnet/vault/status", authRequired, VaultController.getStatus, sendResponse);
+router.post(Config.endpointv1 + "/cloudnet/vault/setup", authRequired, VaultController.setupPassword, sendResponse);
+router.post(Config.endpointv1 + "/cloudnet/vault/unlock", authRequired, VaultController.unlock, sendResponse);
+router.post(Config.endpointv1 + "/cloudnet/vault/change-password", authRequired, VaultController.changePassword, sendResponse);
+router.get(Config.endpointv1 + "/cloudnet/vault/files", authRequired, VaultController.getHiddenFiles, sendResponse);
+router.post(Config.endpointv1 + "/cloudnet/vault/hide", authRequired, VaultController.hideFiles, sendResponse);
+router.post(Config.endpointv1 + "/cloudnet/vault/unhide", authRequired, VaultController.unhideFile, sendResponse);
 
 router.use(setReqHeaderParams)
 

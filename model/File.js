@@ -17,5 +17,7 @@ export default class File {
         this.isSplit = { type: Boolean, default: false };
         this.totalParts = { type: Number, default: 1 };
         this.parts = { type: Array, default: [] };
+        this.isHidden = { type: Number, default: 0 };
+        this.hiddenAt = { type: Date, default: null };
     }
 }
