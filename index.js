@@ -46,7 +46,8 @@ app.use(cors({
         }
     },
     credentials: true,
-    exposedHeaders: ['token', 'uid', 'unqkey', 'issuer', 'code']
+    exposedHeaders: ['token', 'uid', 'unqkey', 'issuer', 'code'],
+    maxAge: 86400 // Cache CORS preflight OPTIONS for 24h instead of Chrome's 5s default
 }));
 
 app.use(express.json({ limit: '50mb' }));
@@ -58,6 +59,10 @@ app.use(fileUpload({
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
 app.use('/', router);
+
+// Keep TCP/TLS connections alive longer than chunk durations to avoid reconnect overhead
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
 
 server.listen(port, '0.0.0.0', () => {
     console.log(`Node app is running on port ${port}`);

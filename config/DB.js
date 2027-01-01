@@ -686,17 +686,27 @@ class DB {
                                         resp.status = 200;
                                         resp.message = errmsg["uservalidate"];
                                 } else {
-                                        const ObjectId = Methods.getObjectId()
-
-                                        const pipeline = [{ $match: { "_id": new ObjectId(uid) } }]
-                                        const user = await MainDB.getmenual("tblcloud_customerdetails", new _CustomerDetails(), pipeline)
-                                        //VALIDATE USERROLE ID
-                                        if (user.ResultData.length > 0) {
-                                                resp.status = 200
-                                                resp.message = errmsg['uservalidate']
+                                        const cacheKey = String(uid);
+                                        if (!this._userExistsCache) this._userExistsCache = new Map();
+                                        const cachedExpiry = this._userExistsCache.get(cacheKey);
+                                        if (cachedExpiry && Date.now() < cachedExpiry) {
+                                                resp.status = 200;
+                                                resp.message = errmsg['uservalidate'];
                                         } else {
-                                                resp.status = 401
-                                                resp.message = "User not found"
+                                                const ObjectId = Methods.getObjectId()
+
+                                                const pipeline = [{ $match: { "_id": new ObjectId(uid) } }]
+                                                const user = await MainDB.getmenual("tblcloud_customerdetails", new _CustomerDetails(), pipeline)
+                                                //VALIDATE USERROLE ID
+                                                if (user.ResultData.length > 0) {
+                                                        this._userExistsCache.set(cacheKey, Date.now() + 60000);
+                                                        resp.status = 200
+                                                        resp.message = errmsg['uservalidate']
+                                                } else {
+                                                        this._userExistsCache.delete(cacheKey);
+                                                        resp.status = 401
+                                                        resp.message = "User not found"
+                                                }
                                         }
                                 }
                         }

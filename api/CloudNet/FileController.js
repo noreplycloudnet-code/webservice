@@ -56,13 +56,13 @@ const HTTP_CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB — fast, low-RAM, avoids Rende
 const LARGE_FILE_THRESHOLD = 10 * 1024 * 1024; // Telegram uses SaveBigFilePart above 10 MB
 const MT_UPLOAD_CONCURRENCY = 4; // Balanced for 512 MB RAM servers
 const MT_SENDER_POOL_SIZE = 2; // 2 parallel MTProto TCP connections per session
-const SOCKET_EMIT_INTERVAL_MS = 500; // Throttle Socket.IO broadcast POSTs to avoid flooding Render
+const SOCKET_EMIT_INTERVAL_MS = 3000; // Frontend already tracks live progress locally; avoid flooding Render socket service
 const MAX_LOCAL_CACHE_SIZE = 25 * 1024 * 1024; // Only cache files <= 25 MB locally to avoid ENOSPC
 
 const lastSocketEmitMap = new Map(); // uploadId -> timestamp
 const restoreSessionPromises = new Map(); // uploadId -> in-flight restore promise
 const persistTimers = new Map(); // uploadId -> debounced MongoDB persist timer
-const PERSIST_DEBOUNCE_MS = 5000;
+const PERSIST_DEBOUNCE_MS = 10000;
 
 function serializeSessionForDb(session) {
     return {
