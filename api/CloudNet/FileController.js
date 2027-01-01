@@ -240,6 +240,41 @@ function createChunkSlice(sourcePath, destPath, start, end) {
     });
 }
 
+const TELEGRAM_REVOKED_PATTERNS = [
+    "SESSION_REVOKED",
+    "AUTH_KEY_UNREGISTERED",
+    "AUTH_KEY_INVALID",
+    "SESSION_EXPIRED",
+    "AUTH_KEY_DUPLICATED",
+    "USER_DEACTIVATED",
+    "USER_DEACTIVATED_BAN"
+];
+
+function isTelegramSessionRevokedError(err) {
+    const text = String(err?.errorMessage || err?.message || err || "").toUpperCase();
+    return TELEGRAM_REVOKED_PATTERNS.some(code => text.includes(code));
+}
+
+function getRevokedTelegramResponse() {
+    return {
+        status: 428,
+        code: "TELEGRAM_SESSION_REVOKED",
+        telegramConnected: false,
+        message: "Your Telegram session was terminated or expired. Please verify your Telegram number with OTP to reconnect."
+    };
+}
+
+function isValidCachedFile(filePath, expectedSize) {
+    try {
+        if (!fs.existsSync(filePath)) return false;
+        if (!expectedSize || expectedSize <= 0) return true;
+        const stats = fs.statSync(filePath);
+        return stats.size === Number(expectedSize);
+    } catch {
+        return false;
+    }
+}
+
 class FileController {
 
     async _uploadToTelegramWithSplitting(client, originalFileName, savePath, uploadId, fileIndex = 0, totalFiles = 1) {
@@ -349,6 +384,31 @@ class FileController {
             try {
                 await client.disconnect();
             } catch (_) {}
+        }
+    }
+
+    async _invalidateTelegramSession(userid) {
+        if (!userid) return;
+        const uidStr = String(userid);
+        const existing = activeTelegramClients.get(uidStr);
+        if (existing) {
+            activeTelegramClients.delete(uidStr);
+            try {
+                existing.client._destroyed = true;
+                await existing.client.destroy();
+            } catch (_) {
+                try { await existing.client.disconnect(); } catch (__) {}
+            }
+        }
+        try {
+            const ObjectId = Methods.getObjectId();
+            await MainDB.Update(
+                "tblcloud_telegramsession",
+                new _TelegramSession(),
+                [{ userid: new ObjectId(uidStr) }, { $set: { status: 0 } }]
+            );
+        } catch (e) {
+            console.error("Failed to mark Telegram session inactive:", e?.message || e);
         }
     }
 
@@ -514,6 +574,15 @@ class FileController {
             next();
         } catch (error) {
             console.error("Upload error:", error?.message || error);
+            if (isTelegramSessionRevokedError(error)) {
+                await this._invalidateTelegramSession(req.headers['uid']);
+                const revokedResp = getRevokedTelegramResponse();
+                if (uploadId) {
+                    emitSocketUpdate({ uploadId, status: 'failed', error: revokedResp.message, code: revokedResp.code });
+                }
+                req.ResponseBody = revokedResp;
+                return next();
+            }
             const errStr = error?.message || "";
             const isTgMissing = errStr.includes("Telegram account not linked") || errStr.includes("session expired");
             const isPartsError = errStr.includes("FILE_PARTS_INVALID");
@@ -691,6 +760,15 @@ class FileController {
             next();
         } catch (error) {
             console.error("Upload folder error:", error?.message || error);
+            if (isTelegramSessionRevokedError(error)) {
+                await this._invalidateTelegramSession(req.headers['uid']);
+                const revokedResp = getRevokedTelegramResponse();
+                if (uploadId) {
+                    emitSocketUpdate({ uploadId, status: 'failed', error: revokedResp.message, code: revokedResp.code });
+                }
+                req.ResponseBody = revokedResp;
+                return next();
+            }
             const errStr = error?.message || "";
             const isTgMissing = errStr.includes("Telegram account not linked") || errStr.includes("session expired");
             const isPartsError = errStr.includes("FILE_PARTS_INVALID");
@@ -783,20 +861,17 @@ class FileController {
                 else contentType = 'application/octet-stream';
             }
 
-            // 2. Full file cached on disk - serve with exact MIME type and inline header (< 10ms)
+            // 2. Full file cached on disk (verify size matches original so thumbnails are never served as full files)
             if (!isThumb && fs.existsSync(cachePath)) {
-                res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-                res.setHeader('Content-Type', contentType);
-                res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(fileName)}"`);
-                if (fileData.size) res.setHeader('Content-Length', fileData.size);
-                return res.sendFile(cachePath);
-            }
-
-            // If an image doesn't have a cached full file yet, but has a thumb, serve thumb
-            if (!isThumb && (contentType.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif)$/i.test(fileName)) && fs.existsSync(thumbPath)) {
-                res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-                res.setHeader('Content-Type', 'image/jpeg');
-                return res.sendFile(thumbPath);
+                if (isValidCachedFile(cachePath, fileData.size)) {
+                    res.setHeader('Cache-Control', fileData.isHidden === 1 ? 'private, max-age=300' : 'public, max-age=31536000, immutable');
+                    res.setHeader('Content-Type', contentType);
+                    res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(fileName)}"`);
+                    if (fileData.size) res.setHeader('Content-Length', fileData.size);
+                    return res.sendFile(cachePath);
+                } else {
+                    try { fs.unlinkSync(cachePath); } catch (_) {}
+                }
             }
 
             if (fileData.telegramMessageId) {
@@ -850,10 +925,10 @@ class FileController {
 
                     if (thumbBuf && thumbBuf.length > 0) {
                         try {
+                            // Only store thumbnails in thumbDir — never overwrite full-resolution cachePath!
                             fs.writeFileSync(thumbPath, thumbBuf);
-                            fs.writeFileSync(cachePath, thumbBuf);
                         } catch (e) {}
-                        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+                        res.setHeader('Cache-Control', fileData.isHidden === 1 ? 'private, max-age=300' : 'public, max-age=31536000, immutable');
                         res.setHeader('Content-Type', 'image/jpeg');
                         return res.send(thumbBuf);
                     } else {
@@ -882,13 +957,17 @@ class FileController {
 
                     const buf = await client.downloadMedia(msg, {});
                     if (buf && buf.length > 0) {
-                        try {
-                            fs.writeFileSync(cachePath, buf);
-                            if (fileData.mimetype?.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif)$/i.test(fileData.name)) {
+                        if (buf.length <= MAX_LOCAL_CACHE_SIZE) {
+                            try {
+                                fs.writeFileSync(cachePath, buf);
+                            } catch (e) {}
+                        }
+                        if (!fs.existsSync(thumbPath) && (fileData.mimetype?.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif)$/i.test(fileData.name)) && buf.length <= MAX_LOCAL_CACHE_SIZE) {
+                            try {
                                 fs.writeFileSync(thumbPath, buf);
-                            }
-                        } catch (e) {}
-                        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+                            } catch (e) {}
+                        }
+                        res.setHeader('Cache-Control', fileData.isHidden === 1 ? 'private, max-age=300' : 'public, max-age=31536000, immutable');
                         return res.send(buf);
                     }
                     return res.status(404).send("Could not retrieve file content");
@@ -909,6 +988,13 @@ class FileController {
             }
         } catch (error) {
             console.error("View file error:", error);
+            if (isTelegramSessionRevokedError(error)) {
+                await this._invalidateTelegramSession(req.headers['uid']);
+                if (!res.headersSent) {
+                    return res.status(428).json(getRevokedTelegramResponse());
+                }
+                return;
+            }
             if (!res.headersSent) {
                 res.status(500).send(error.message);
             }
@@ -975,19 +1061,16 @@ class FileController {
                 else contentType = 'application/octet-stream';
             }
 
-            // 1. ULTRA-FAST SUB-10MS INSTANT DISK CACHE FOR DOWNLOADS
+            // 1. ULTRA-FAST SUB-10MS INSTANT DISK CACHE FOR FULL-RES DOWNLOADS
             if (fs.existsSync(cachePath)) {
-                res.setHeader('Content-Disposition', 'attachment; filename="' + encodeURIComponent(fileName) + '"');
-                res.setHeader('Content-Type', contentType);
-                if (fileData.size) res.setHeader('Content-Length', fileData.size);
-                return res.sendFile(cachePath);
-            }
-
-            if (fs.existsSync(thumbPath) && (contentType.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif)$/i.test(fileName))) {
-                res.setHeader('Content-Disposition', 'attachment; filename="' + encodeURIComponent(fileName) + '"');
-                res.setHeader('Content-Type', contentType || 'image/jpeg');
-                if (fileData.size) res.setHeader('Content-Length', fileData.size);
-                return res.sendFile(thumbPath);
+                if (isValidCachedFile(cachePath, fileData.size)) {
+                    res.setHeader('Content-Disposition', 'attachment; filename="' + encodeURIComponent(fileName) + '"');
+                    res.setHeader('Content-Type', contentType);
+                    if (fileData.size) res.setHeader('Content-Length', fileData.size);
+                    return res.sendFile(cachePath);
+                } else {
+                    try { fs.unlinkSync(cachePath); } catch (_) {}
+                }
             }
 
             if (fileData.telegramMessageId) {
@@ -1042,6 +1125,11 @@ class FileController {
             }
         } catch (error) {
             console.error("Download error:", error);
+            if (isTelegramSessionRevokedError(error)) {
+                await this._invalidateTelegramSession(req.headers['uid']);
+                req.ResponseBody = getRevokedTelegramResponse();
+                return next();
+            }
             req.ResponseBody = { status: 500, message: error.message };
             next();
         } finally {
@@ -1351,6 +1439,11 @@ class FileController {
             next();
         } catch (error) {
             console.error("Init chunked upload error:", error?.message || error);
+            if (isTelegramSessionRevokedError(error)) {
+                await this._invalidateTelegramSession(req.headers['uid']);
+                req.ResponseBody = getRevokedTelegramResponse();
+                return next();
+            }
             const errStr = error?.message || "";
             const isTgMissing = errStr.includes("Telegram account not linked") || errStr.includes("session expired");
             req.ResponseBody = {
@@ -1650,6 +1743,26 @@ class FileController {
                 req.ResponseBody = { status: 499, message: "USER_CANCELED" };
                 return next();
             }
+            if (isTelegramSessionRevokedError(error)) {
+                const userid = req.headers['uid'];
+                await this._invalidateTelegramSession(userid);
+                const session = chunkedUploads.get(uploadId);
+                if (session) {
+                    session.canceled = true;
+                    chunkedUploads.delete(uploadId);
+                    await cleanupSessionSenders(session);
+                }
+                await deletePersistedUploadSession(uploadId);
+                const revokedResp = getRevokedTelegramResponse();
+                emitSocketUpdate({
+                    uploadId,
+                    status: 'failed',
+                    error: revokedResp.message,
+                    code: revokedResp.code
+                });
+                req.ResponseBody = revokedResp;
+                return next();
+            }
             console.error("Upload chunk error:", error?.message || error);
             req.ResponseBody = {
                 status: 500,
@@ -1750,6 +1863,16 @@ class FileController {
             next();
         } catch (error) {
             console.error("Complete chunked upload error:", error?.message || error);
+            if (isTelegramSessionRevokedError(error)) {
+                await this._invalidateTelegramSession(req.headers['uid']);
+                const revokedResp = getRevokedTelegramResponse();
+                const uploadId = req.body?.uploadId;
+                if (uploadId) {
+                    emitSocketUpdate({ uploadId, status: 'failed', error: revokedResp.message, code: revokedResp.code });
+                }
+                req.ResponseBody = revokedResp;
+                return next();
+            }
             const uploadId = req.body?.uploadId;
             if (uploadId) {
                 emitSocketUpdate({

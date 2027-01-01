@@ -23,6 +23,7 @@ const authRequired = UserAuth({ required: true });
 const authOptional = UserAuth({ required: false });
 
 router.get(Config.endpointv1 + "/cloudnet/health", authOptional, CloudController.healthCheck, sendResponse);
+router.get(Config.endpointv1 + "/cloudnet/search", authRequired, CloudController.search, sendResponse);
 router.get(Config.endpointv1 + "/cloudnet/cron/cleanup-trash", CleanupController.purgeExpiredTrash, sendResponse);
 router.post(Config.endpointv1 + "/cloudnet/cron/cleanup-trash", CleanupController.purgeExpiredTrash, sendResponse);
 
