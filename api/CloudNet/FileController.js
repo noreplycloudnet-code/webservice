@@ -61,6 +61,8 @@ const MAX_LOCAL_CACHE_SIZE = 25 * 1024 * 1024; // Only cache files <= 25 MB loca
 
 const lastSocketEmitMap = new Map(); // uploadId -> timestamp
 const restoreSessionPromises = new Map(); // uploadId -> in-flight restore promise
+const persistTimers = new Map(); // uploadId -> debounced MongoDB persist timer
+const PERSIST_DEBOUNCE_MS = 5000;
 
 function serializeSessionForDb(session) {
     return {
@@ -130,6 +132,11 @@ function hydrateSessionFromDb(doc, client = null) {
 }
 
 async function persistUploadSession(session) {
+    const timer = persistTimers.get(session.uploadId);
+    if (timer) {
+        clearTimeout(timer);
+        persistTimers.delete(session.uploadId);
+    }
     try {
         const data = serializeSessionForDb(session);
         if (session._dbId) {
@@ -142,7 +149,23 @@ async function persistUploadSession(session) {
     }
 }
 
+function schedulePersistUploadSession(session) {
+    if (!session || persistTimers.has(session.uploadId)) return;
+    const timer = setTimeout(() => {
+        persistTimers.delete(session.uploadId);
+        if (chunkedUploads.has(session.uploadId) && !session.canceled) {
+            persistUploadSession(session);
+        }
+    }, PERSIST_DEBOUNCE_MS);
+    persistTimers.set(session.uploadId, timer);
+}
+
 async function deletePersistedUploadSession(uploadId) {
+    const timer = persistTimers.get(uploadId);
+    if (timer) {
+        clearTimeout(timer);
+        persistTimers.delete(uploadId);
+    }
     try {
         await MainDB.Delete("tblcloud_uploadsessions", new _UploadSession(), { uploadId });
     } catch (_) {}
@@ -1333,13 +1356,33 @@ class FileController {
                 session.senders.push(primary);
             }
 
-            // Open parallel TCP senders to the same DC to bypass single-socket throughput caps
+            // Open parallel TCP senders to the same DC with a 10s timeout so GramJS's
+            // internal reconnect loop can never hang the chunk request indefinitely.
             const needed = Math.max(0, MT_SENDER_POOL_SIZE - session.senders.length);
             if (needed > 0 && typeof client._createExportedSender === 'function' && typeof client._connectSender === 'function') {
                 const extras = await Promise.allSettled(
                     Array.from({ length: needed }, async () => {
                         const s = client._createExportedSender(dcId);
-                        return await client._connectSender(s, dcId);
+                        let timedOut = false;
+                        const timerRef = { id: null };
+                        const connectPromise = client._connectSender(s, dcId).then((connected) => {
+                            if (timedOut && connected && connected !== primary) {
+                                connected.disconnect().catch(() => {});
+                            }
+                            return connected;
+                        });
+                        const timeoutPromise = new Promise((_, reject) => {
+                            timerRef.id = setTimeout(() => {
+                                timedOut = true;
+                                try { s.disconnect(); } catch (_) {}
+                                reject(new Error('Extra sender connect timeout'));
+                            }, 10000);
+                        });
+                        try {
+                            return await Promise.race([connectPromise, timeoutPromise]);
+                        } finally {
+                            clearTimeout(timerRef.id);
+                        }
                     })
                 );
                 for (const result of extras) {
@@ -1430,7 +1473,7 @@ class FileController {
             const client = await this._getTelegramClient(userid);
             session.client = client;
 
-            // Reuse parallel MTProto TCP sender pool (up to 4 connections)
+            // Reuse parallel MTProto TCP sender pool (up to MT_SENDER_POOL_SIZE connections)
             const senders = await this._ensureUploadSenders(session, client);
             const pickSender = async () => {
                 if (senders.length > 0) {
@@ -1440,11 +1483,12 @@ class FileController {
                 return await client.getSender(client.session.dcId);
             };
 
-            // Slice the HTTP chunk into 512 KB MTProto parts (kept strictly in RAM)
+            // Slice the HTTP chunk into 512 KB MTProto parts (skip already-uploaded slices on retry)
             const slices = [];
             for (let localOff = 0; localOff < chunkBuffer.length; localOff += MT_PART_SIZE) {
                 const sliceEnd = Math.min(localOff + MT_PART_SIZE, chunkBuffer.length);
                 const filePart = (chunkOffset + localOff) / MT_PART_SIZE;
+                if (partState.uploadedParts.has(filePart)) continue;
                 slices.push({
                     filePart,
                     bytes: chunkBuffer.subarray(localOff, sliceEnd)
@@ -1532,7 +1576,7 @@ class FileController {
             // If all 512 KB slices for this Telegram part are done, commit it to Saved Messages
             if (partState.uploadedParts.size === partState.mtPartCount && !partState.committed && !partState.committing) {
                 partState.committing = true;
-                partState.commitPromise = (async () => {
+                const commitPromise = (async () => {
                     if (session.canceled) throw new Error("USER_CANCELED");
                     const inputFile = partState.isLarge
                         ? new Api.InputFileBig({
@@ -1557,16 +1601,20 @@ class FileController {
                     partState.committed = true;
                     await persistUploadSession(session);
                 })();
-                partState.commitPromise.catch(() => {
+                partState.commitPromise = commitPromise;
+                commitPromise.catch(() => {
                     partState.committing = false;
+                    if (partState.commitPromise === commitPromise) {
+                        partState.commitPromise = null;
+                    }
                 });
             }
 
             if (partState.commitPromise) {
                 await partState.commitPromise;
             } else {
-                // Persist progress in MongoDB once per chunk so restarts resume without losing progress
-                await persistUploadSession(session);
+                // Debounced non-blocking persist so MongoDB latency never slows down chunk responses
+                schedulePersistUploadSession(session);
             }
 
             req.ResponseBody = {
