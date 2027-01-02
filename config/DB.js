@@ -651,6 +651,7 @@ class DB {
                                 var token = jwt.sign(payload, privateKEY, signOptions);
 
 
+                                const nowMs = Date.now();
                                 let data = {
                                         unqkey: unqkey,
                                         uid: uid,
@@ -658,11 +659,28 @@ class DB {
                                         useragent: useragent,
                                         exp: tokenExpiry,
                                         entry_date: Methods.getdatetimestr(),
+                                        logintimestamp: nowMs,
                                         isvalid: 1,
                                         token: token,
                                         rememberMe: !!rememberMe,
-                                        last_activity: Date.now()
+                                        last_activity: nowMs
                                 }
+
+                                // Replace previous active tokens for the same device/browser so logins don't pile up
+                                if (!String(uid).includes("guest-")) {
+                                        try {
+                                                const TokenModel = this.createmodel('tblcloud_tokens', new _Tokenexpiry());
+                                                if (TokenModel?.objModel) {
+                                                        await TokenModel.objModel.updateMany(
+                                                                { uid: String(uid), useragent: useragent, isvalid: 1 },
+                                                                { $set: { isvalid: 0 } }
+                                                        );
+                                                }
+                                        } catch (cleanupErr) {
+                                                console.error("Failed to replace old device sessions:", cleanupErr?.message || cleanupErr);
+                                        }
+                                }
+
                                 // let tokenexpiry = Object.assign(new _Tokenexpiry(), data)
                                 const chk = await this.executedata('i', new _Tokenexpiry(), 'tblcloud_tokens', data)
 

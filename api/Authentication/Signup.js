@@ -7,9 +7,42 @@ import _Permissions from "../../model/Permissions.js"
 import _Menu from "../../model/Menu.js"
 import _VisitorCount from "../../model/VisitorCount.js"
 import _TelegramSession from "../../model/TelegramSession.js"
+import jwt from "jsonwebtoken"
 import _Tokenexpiry from "../../model/Tokenexpiry.js"
 
 const ObjectId = Methods.getObjectId()
+
+function getDeviceKey(ua) {
+        if (!ua) return "unknown|unknown";
+        let device = "unknown";
+        if (ua.includes("Windows")) device = "windows";
+        else if (ua.includes("Mac OS")) device = "mac";
+        else if (ua.includes("Linux")) device = "linux";
+        else if (ua.includes("Android")) device = "android";
+        else if (ua.includes("iPhone") || ua.includes("iPad")) device = "ios";
+
+        let browser = "unknown";
+        if (ua.includes("Edg")) browser = "edge";
+        else if (ua.includes("Chrome")) browser = "chrome";
+        else if (ua.includes("Firefox")) browser = "firefox";
+        else if (ua.includes("Safari")) browser = "safari";
+
+        return `${device}|${browser}`;
+}
+
+function getSessionTimestamp(s) {
+        if (s?.last_activity) return Number(s.last_activity);
+        if (s?.logintimestamp) return Number(s.logintimestamp);
+        if (s?.entry_date) {
+                const parsed = new Date(s.entry_date).getTime();
+                if (!isNaN(parsed)) return parsed;
+        }
+        if (s?.createdAt) {
+                const parsed = new Date(s.createdAt).getTime();
+                if (!isNaN(parsed)) return parsed;
+        }
+        return 0;
+}
 class Signup {
         async health(req, res, next) {
                 var ResponseBody = {}
@@ -495,15 +528,93 @@ class Signup {
                                 return next();
                         }
 
+                        const rawHeaderToken = req.headers.token || "";
+                        const currentToken = rawHeaderToken.startsWith("Bearer ")
+                                ? rawHeaderToken.slice(7).trim()
+                                : rawHeaderToken.trim();
+
                         const sessionsResp = await MainDB.getmenual("tblcloud_tokens", new _Tokenexpiry(), [
-                                { $match: { uid: uid, isvalid: 1 } },
-                                { $sort: { logintimestamp: -1 } }
+                                { $match: { uid: String(uid), isvalid: 1 } },
+                                { $sort: { last_activity: -1, logintimestamp: -1, createdAt: -1 } }
                         ]);
+
+                        const allRows = sessionsResp.ResultData || [];
+                        const now = Date.now();
+                        const ONE_MONTH_MS = 30 * 24 * 60 * 60 * 1000;
+                        const toInvalidateIds = [];
+                        const validRows = [];
+
+                        for (const s of allRows) {
+                                const isCurrent = Boolean(currentToken && s.token === currentToken);
+                                let isExpired = false;
+
+                                if (!isCurrent) {
+                                        // Check JWT exp claim
+                                        try {
+                                                const decoded = jwt.decode(s.token);
+                                                if (decoded?.exp && decoded.exp * 1000 < now) {
+                                                        isExpired = true;
+                                                }
+                                        } catch (_) {}
+
+                                        // Check Remember Me 30-day inactivity rule
+                                        if (!isExpired && s.rememberMe) {
+                                                const lastAct = getSessionTimestamp(s);
+                                                if (lastAct > 0 && now - lastAct > ONE_MONTH_MS) {
+                                                        isExpired = true;
+                                                }
+                                        }
+                                }
+
+                                if (isExpired) {
+                                        toInvalidateIds.push(s._id);
+                                } else {
+                                        validRows.push({ ...s, isCurrent });
+                                }
+                        }
+
+                        // Ensure current session is evaluated first, then newest activity
+                        validRows.sort((a, b) => {
+                                if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
+                                return getSessionTimestamp(b) - getSessionTimestamp(a);
+                        });
+
+                        // Deduplicate by device/browser — keep latest (or current) per device, invalidate older duplicates
+                        const seenDevices = new Set();
+                        const dedupedSessions = [];
+                        for (const s of validRows) {
+                                const key = getDeviceKey(s.useragent);
+                                if (seenDevices.has(key)) {
+                                        toInvalidateIds.push(s._id);
+                                        continue;
+                                }
+                                seenDevices.add(key);
+                                dedupedSessions.push({
+                                        _id: s._id,
+                                        useragent: s.useragent,
+                                        ip: s.ip || null,
+                                        entry_date: s.entry_date,
+                                        last_activity: s.last_activity || s.logintimestamp || null,
+                                        logintimestamp: s.logintimestamp || null,
+                                        isCurrent: s.isCurrent
+                                });
+                        }
+
+                        // Clean up expired & superseded duplicate rows in MongoDB in background
+                        if (toInvalidateIds.length > 0) {
+                                const TokenModel = MainDB.createmodel("tblcloud_tokens", new _Tokenexpiry());
+                                if (TokenModel?.objModel) {
+                                        TokenModel.objModel.updateMany(
+                                                { _id: { $in: toInvalidateIds }, uid: String(uid) },
+                                                { $set: { isvalid: 0 } }
+                                        ).catch(e => console.error("Session cleanup error:", e?.message || e));
+                                }
+                        }
 
                         req.ResponseBody = {
                                 status: 200,
                                 message: "Success",
-                                data: sessionsResp.ResultData || []
+                                data: dedupedSessions
                         };
                         next();
                 } catch (error) {
