@@ -132,13 +132,20 @@ export function UserAuth(options = {}) {
                         });
                 }
 
-                // ✅ Valid user → set headers
+                // ✅ Valid user → return newly rotated JWT in headers
                 if (userauth?.key && userauth?.unqkey) {
-                        res.set({ key: userauth.key, unqkey: userauth.unqkey });
+                        const rotatedToken = userauth.token || userauth.key;
+                        res.set({
+                                token: rotatedToken,
+                                key: rotatedToken,
+                                uid: userauth.uid || req.headers.uid,
+                                unqkey: userauth.unqkey
+                        });
 
                         if (Config.dataencryption === true) {
                                 const data = {
-                                        key: userauth.key || "",
+                                        token: rotatedToken,
+                                        key: rotatedToken,
                                         unqkey: userauth.unqkey || "",
                                 };
 

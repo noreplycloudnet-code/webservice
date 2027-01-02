@@ -627,18 +627,19 @@ class DB {
                 return resp
         }
 
-        async getjwt(uid, unqkey, iss, useragent, aud, exph = "10h", rememberMe = false) {
+        async getjwt(uid, unqkey, iss, useragent, aud) {
 
                 try {
                         if (iss && uid && unqkey && useragent) {
-                                const tokenExpiry = rememberMe ? "365d" : exph;
+                                // Session duration & rememberMe are managed strictly by the frontend
+                                const tokenExpiry = "365d";
 
-                                // PAYLOAD
+                                // PAYLOAD (unique jti guarantees every rotated token is a distinct string)
                                 var payload = {
                                         uid: uid,
                                         unqkey: unqkey,
                                         useragent: useragent,
-                                        rememberMe: !!rememberMe
+                                        jti: Methods.generateuuid()
                                 };
 
                                 // SIGNING OPTIONS
@@ -656,13 +657,14 @@ class DB {
                                         unqkey: unqkey,
                                         uid: uid,
                                         iss: iss,
+                                        aud: aud || "",
                                         useragent: useragent,
                                         exp: tokenExpiry,
                                         entry_date: Methods.getdatetimestr(),
                                         logintimestamp: nowMs,
                                         isvalid: 1,
                                         token: token,
-                                        rememberMe: !!rememberMe,
+                                        rememberMe: false,
                                         last_activity: nowMs
                                 }
 
@@ -763,44 +765,54 @@ class DB {
                         if (!decoded || decoded.uid !== uid || decoded.unqkey !== unqkey) {
                                 return { status: 401, message: "Token user mismatch" };
                         }
-                        const expipipeline = [{ $match: { unqkey: unqkey, uid: uid.toString(), isvalid: 1 } }]
+                        // Strict single-active-JWT match: if an old/deleted/replaced token is sent, reject immediately (401)
+                        const TokenModel = this.createmodel("tblcloud_tokens", new _Tokenexpiry());
+                        const activeToken = TokenModel?.objModel
+                                ? await TokenModel.objModel.findOne({
+                                        unqkey: unqkey,
+                                        uid: uid.toString(),
+                                        token: token,
+                                        isvalid: 1
+                                })
+                                : null;
 
-                        const tokenRecord = await this.getmenual("tblcloud_tokens", new _Tokenexpiry(), expipipeline);
-
-                        if (!tokenRecord.ResultData.length) {
-                                return { status: 401, message: "Token invalid or revoked" };
+                        if (!activeToken) {
+                                return { status: 401, message: "Token invalid, expired, or already used. Please log in again." };
                         }
 
-                        const activeToken = tokenRecord.ResultData[0];
+                        // Rotate JWT on every authenticated request (no backend rememberMe limit — frontend manages TTL)
+                        const newPayload = {
+                                uid: decoded.uid,
+                                unqkey: decoded.unqkey,
+                                useragent: decoded.useragent || activeToken.useragent || "",
+                                jti: Methods.generateuuid()
+                        };
+                        const newSignOptions = {
+                                issuer: decoded.iss || activeToken.iss || "cloudnet_web",
+                                expiresIn: "365d",
+                                algorithm: "RS256"
+                        };
+                        if (decoded.aud || activeToken.aud) {
+                                newSignOptions.audience = decoded.aud || activeToken.aud;
+                        }
+                        const newToken = jwt.sign(newPayload, privateKEY, newSignOptions);
 
-                        // 🔍 Check 1-month (30 days) inactivity rule for Remember Me users
-                        const ONE_MONTH_MS = 30 * 24 * 60 * 60 * 1000;
-                        const now = Date.now();
+                        // Atomically replace & delete the old JWT so reusing it immediately fails with 401
+                        const rotated = await TokenModel.objModel.updateOne(
+                                { _id: activeToken._id, token: token, isvalid: 1 },
+                                { $set: { token: newToken, last_activity: Date.now() } }
+                        );
 
-                        if (activeToken.rememberMe) {
-                                const lastActivity = activeToken.last_activity ? Number(activeToken.last_activity) : (activeToken.entry_date ? new Date(activeToken.entry_date).getTime() : now);
-                                if (now - lastActivity > ONE_MONTH_MS) {
-                                        // Inactive for more than 1 month - expire token
-                                        await this.Update("tblcloud_tokens", new _Tokenexpiry(), [
-                                                { _id: activeToken._id },
-                                                { isvalid: 0 }
-                                        ]);
-                                        return { status: 401, message: "Session expired due to 1 month of inactivity." };
-                                }
-
-                                // Active within 1 month - refresh last_activity timestamp (throttled to every 5 minutes)
-                                if (!activeToken.last_activity || (now - activeToken.last_activity > 5 * 60 * 1000)) {
-                                        this.Update("tblcloud_tokens", new _Tokenexpiry(), [
-                                                { _id: activeToken._id },
-                                                { last_activity: now }
-                                        ]).catch(e => console.error("Error updating last_activity:", e));
-                                }
+                        if (!rotated || rotated.matchedCount === 0) {
+                                return { status: 401, message: "Token invalid or already replaced. Please log in again." };
                         }
 
                         return {
                                 status: 200,
                                 message: "Token valid",
-                                key: token,
+                                token: newToken,
+                                key: newToken,
+                                uid: uid.toString(),
                                 unqkey: decoded.unqkey,
                         };
                 } catch (err) {
