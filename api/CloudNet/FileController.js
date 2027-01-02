@@ -1,5 +1,6 @@
 import { MainDB, Methods, Config } from "../../config/Init.js";
 import _File from "../../model/File.js";
+import _RecentFile from "../../model/RecentFile.js";
 import _Folder from "../../model/Folder.js";
 import _Share from "../../model/Share.js";
 import ShareController from "./ShareController.js";
@@ -86,6 +87,8 @@ const MT_UPLOAD_CONCURRENCY = 4; // Balanced for 512 MB RAM servers
 const MT_SENDER_POOL_SIZE = 2; // 2 parallel MTProto TCP connections per session
 const MT_DOWNLOAD_WORKERS = 4; // 4 concurrent 512 KB GetFile requests (~2 MB max RAM in flight)
 const MT_DOWNLOAD_SENDERS = 3; // Up to 3 parallel TCP connections per DC for downloads
+const STREAM_CHUNK_WINDOW = 4 * 1024 * 1024; // 4 MB per HTTP 206 Range chunk (YouTube-style streaming)
+const STREAM_MAX_RANGE_BYTES = 16 * 1024 * 1024; // Cap explicit range requests at 16 MB
 const DOWNLOAD_CHUNK_TIMEOUT_MS = 12000; // Fail fast if a single TCP chunk stalls
 const DOWNLOAD_SENDER_CONNECT_TIMEOUT_MS = 6000;
 const SOCKET_EMIT_INTERVAL_MS = 3000; // Frontend already tracks live progress locally; avoid flooding Render socket service
@@ -838,6 +841,16 @@ class FileController {
 
     viewFile = async (req, res, next) => {
         let client = null;
+        let tempCachePath = null;
+        let cacheWriteStream = null;
+        const isAbortedRef = { aborted: false };
+        const onClose = () => {
+            if (!res.writableEnded) {
+                isAbortedRef.aborted = true;
+            }
+        };
+        req.on('close', onClose);
+
         try {
             const { fileId } = req.params;
             const isThumb = req.query.thumb === '1' || req.query.thumb === 'true';
@@ -895,21 +908,28 @@ class FileController {
                 else if (ext === '.webp') contentType = 'image/webp';
                 else if (ext === '.gif') contentType = 'image/gif';
                 else if (ext === '.svg') contentType = 'image/svg+xml';
-                else if (ext === '.mp4') contentType = 'video/mp4';
+                else if (['.mp4', '.m4v'].includes(ext)) contentType = 'video/mp4';
                 else if (ext === '.webm') contentType = 'video/webm';
+                else if (ext === '.mkv') contentType = 'video/x-matroska';
+                else if (ext === '.mov') contentType = 'video/mp4';
+                else if (ext === '.avi') contentType = 'video/x-msvideo';
                 else if (ext === '.mp3') contentType = 'audio/mpeg';
+                else if (ext === '.m4a') contentType = 'audio/mp4';
+                else if (ext === '.wav') contentType = 'audio/wav';
+                else if (ext === '.ogg') contentType = 'audio/ogg';
+                else if (ext === '.flac') contentType = 'audio/flac';
                 else if (['.txt', '.log'].includes(ext)) contentType = 'text/plain';
                 else if (ext === '.html') contentType = 'text/html';
                 else contentType = 'application/octet-stream';
             }
 
-            // 2. Full file cached on disk (verify size matches original so thumbnails are never served as full files)
+            // 2. Full file cached on disk (Express sendFile supports HTTP 206 Range automatically)
             if (!isThumb && fs.existsSync(cachePath)) {
                 if (isValidCachedFile(cachePath, fileData.size)) {
                     res.setHeader('Cache-Control', fileData.isHidden === 1 ? 'private, max-age=300' : 'public, max-age=31536000, immutable');
                     res.setHeader('Content-Type', contentType);
+                    res.setHeader('Accept-Ranges', 'bytes');
                     res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(fileName)}"`);
-                    if (fileData.size) res.setHeader('Content-Length', fileData.size);
                     return res.sendFile(cachePath);
                 } else {
                     try { fs.unlinkSync(cachePath); } catch (_) {}
@@ -930,26 +950,26 @@ class FileController {
                     return res.status(500).send("Telegram connection failed: " + clientErr.message);
                 }
 
-                let msg = null;
-                try {
-                    const messages = await client.getMessages("me", { ids: [fileData.telegramMessageId] });
-                    if (messages && messages.length > 0 && messages[0]) {
-                        msg = messages[0];
-                    }
-                } catch (getMsgErr) {
-                    console.error("Failed to get Telegram message:", getMsgErr.message);
-                }
-
-                if (!msg) {
-                    if (fs.existsSync(thumbPath)) {
-                        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-                        res.setHeader('Content-Type', 'image/jpeg');
-                        return res.sendFile(thumbPath);
-                    }
-                    return res.status(404).send("File not found on Telegram");
-                }
-
                 if (isThumb) {
+                    let msg = null;
+                    try {
+                        const messages = await client.getMessages("me", { ids: [fileData.telegramMessageId] });
+                        if (messages && messages.length > 0 && messages[0]) {
+                            msg = messages[0];
+                        }
+                    } catch (getMsgErr) {
+                        console.error("Failed to get Telegram message:", getMsgErr.message);
+                    }
+
+                    if (!msg) {
+                        if (fs.existsSync(thumbPath)) {
+                            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+                            res.setHeader('Content-Type', 'image/jpeg');
+                            return res.sendFile(thumbPath);
+                        }
+                        return res.status(404).send("File not found on Telegram");
+                    }
+
                     let thumbBuf = null;
                     try {
                         thumbBuf = await client.downloadMedia(msg, { thumb: 1 });
@@ -976,48 +996,185 @@ class FileController {
                     } else {
                         return res.status(404).send("Thumbnail not available");
                     }
-                } else {
-                    res.setHeader('Content-Type', fileData.mimetype || 'application/octet-stream');
-                    res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(fileData.name)}"`);
-
-                    if (fileData.isSplit && Array.isArray(fileData.parts) && fileData.parts.length > 0) {
-                        if (fileData.size) {
-                            res.setHeader('Content-Length', fileData.size);
-                        }
-                        const sortedParts = [...fileData.parts].sort((a, b) => a.partIndex - b.partIndex);
-                        for (const part of sortedParts) {
-                            const partMsgs = await client.getMessages("me", { ids: [part.telegramMessageId] });
-                            if (partMsgs && partMsgs[0]) {
-                                const partBuf = await client.downloadMedia(partMsgs[0], {});
-                                if (partBuf) {
-                                    res.write(partBuf);
-                                }
-                            }
-                        }
-                        return res.end();
-                    }
-
-                    const buf = await client.downloadMedia(msg, {});
-                    if (buf && buf.length > 0) {
-                        if (buf.length <= MAX_LOCAL_CACHE_SIZE) {
-                            try {
-                                fs.writeFileSync(cachePath, buf);
-                            } catch (e) {}
-                        }
-                        if (!fs.existsSync(thumbPath) && (fileData.mimetype?.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif)$/i.test(fileData.name)) && buf.length <= MAX_LOCAL_CACHE_SIZE) {
-                            try {
-                                fs.writeFileSync(thumbPath, buf);
-                            } catch (e) {}
-                        }
-                        res.setHeader('Cache-Control', fileData.isHidden === 1 ? 'private, max-age=300' : 'public, max-age=31536000, immutable');
-                        return res.send(buf);
-                    }
-                    return res.status(404).send("Could not retrieve file content");
                 }
+
+                // --- Full file / Chunked HTTP 206 Range Streaming (original quality, zero full-file buffering) ---
+                const totalSize = Number(fileData.size) || 0;
+                const rangeHeader = req.headers.range;
+                const isSplit = Boolean(fileData.isSplit && Array.isArray(fileData.parts) && fileData.parts.length > 0);
+
+                // Parse HTTP Range header when provided (e.g. Chrome video/audio seeking & chunk buffering)
+                if (rangeHeader && totalSize > 0) {
+                    const parsedRange = this._parseHttpRange(rangeHeader, totalSize);
+                    if (!parsedRange) {
+                        res.setHeader('Content-Range', `bytes */${totalSize}`);
+                        return res.status(416).end();
+                    }
+                    const { start, end } = parsedRange;
+                    const chunkLength = end - start + 1;
+
+                    res.status(206);
+                    res.setHeader('Content-Type', contentType);
+                    res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(fileName)}"`);
+                    res.setHeader('Accept-Ranges', 'bytes');
+                    res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+                    res.setHeader('Content-Length', chunkLength);
+                    res.setHeader('X-Accel-Buffering', 'no');
+                    res.setHeader('Cache-Control', fileData.isHidden === 1 ? 'private, max-age=300' : 'public, max-age=3600');
+                    if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+                    if (isSplit) {
+                        const sortedParts = [...fileData.parts].sort((a, b) => a.partIndex - b.partIndex);
+                        // Determine which split parts overlap [start, end]
+                        let cursor = 0;
+                        const neededParts = [];
+                        for (const part of sortedParts) {
+                            const partSize = Number(part.size) || 0;
+                            const partStart = cursor;
+                            const partEnd = cursor + partSize - 1;
+                            cursor += partSize;
+                            if (partEnd < start || partStart > end) continue;
+                            neededParts.push({
+                                part,
+                                localStart: Math.max(0, start - partStart),
+                                localEnd: Math.min(partSize - 1, end - partStart)
+                            });
+                        }
+
+                        const msgIds = neededParts.map(n => n.part.telegramMessageId).filter(Boolean);
+                        const messages = await client.getMessages("me", { ids: msgIds });
+                        const msgMap = new Map();
+                        for (const m of (messages || [])) {
+                            if (m && m.id) msgMap.set(m.id, m);
+                        }
+
+                        for (const item of neededParts) {
+                            if (isAbortedRef.aborted || res.destroyed) break;
+                            const pMsg = msgMap.get(item.part.telegramMessageId);
+                            if (!pMsg) continue;
+                            const ok = await this._streamTelegramRange(
+                                client,
+                                pMsg,
+                                item.localStart,
+                                item.localEnd,
+                                res,
+                                isAbortedRef,
+                                userid,
+                                { name: `${fileName} [part ${item.part.partIndex}]`, size: item.part.size }
+                            );
+                            if (!ok) break;
+                        }
+                    } else {
+                        const messages = await client.getMessages("me", { ids: [fileData.telegramMessageId] });
+                        const msg = messages?.[0];
+                        if (!msg) {
+                            if (!res.writableEnded) res.end();
+                            return;
+                        }
+                        await this._streamTelegramRange(
+                            client,
+                            msg,
+                            start,
+                            end,
+                            res,
+                            isAbortedRef,
+                            userid,
+                            { name: fileName, size: totalSize }
+                        );
+                    }
+
+                    if (!res.writableEnded) res.end();
+                    return;
+                }
+
+                // Non-Range request (images, PDFs, or initial probe): stream with parallel workers
+                if (isSplit) {
+                    const sortedParts = [...fileData.parts].sort((a, b) => a.partIndex - b.partIndex);
+                    const msgIds = sortedParts.map(p => p.telegramMessageId).filter(Boolean);
+                    const messages = await client.getMessages("me", { ids: msgIds });
+                    const msgMap = new Map();
+                    for (const m of (messages || [])) {
+                        if (m && m.id) msgMap.set(m.id, m);
+                    }
+
+                    res.setHeader('Content-Type', contentType);
+                    res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(fileName)}"`);
+                    res.setHeader('Accept-Ranges', 'bytes');
+                    res.setHeader('X-Accel-Buffering', 'no');
+                    if (totalSize > 0) res.setHeader('Content-Length', totalSize);
+                    if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+                    for (const part of sortedParts) {
+                        if (isAbortedRef.aborted || res.destroyed) break;
+                        const pMsg = msgMap.get(part.telegramMessageId);
+                        if (!pMsg) continue;
+                        const ok = await this._streamTelegramMessage(client, pMsg, res, isAbortedRef, null, null, userid, { name: `${fileName} (part ${part.partIndex})`, size: part.size });
+                        if (!ok) break;
+                    }
+                    if (!res.writableEnded) res.end();
+                    return;
+                }
+
+                const messages = await client.getMessages("me", { ids: [fileData.telegramMessageId] });
+                const msg = messages?.[0];
+                if (!msg) {
+                    return res.status(404).send("File not found on Telegram");
+                }
+
+                const shouldCache = totalSize > 0 && totalSize <= MAX_LOCAL_CACHE_SIZE && fileData.isHidden !== 1;
+                let writtenBytes = 0;
+                if (shouldCache) {
+                    tempCachePath = `${cachePath}.tmp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+                    try {
+                        cacheWriteStream = fs.createWriteStream(tempCachePath);
+                        cacheWriteStream.on('error', () => { cacheWriteStream = null; });
+                    } catch (_) {
+                        cacheWriteStream = null;
+                        tempCachePath = null;
+                    }
+                }
+
+                res.setHeader('Content-Type', contentType);
+                res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(fileName)}"`);
+                res.setHeader('Accept-Ranges', 'bytes');
+                res.setHeader('X-Accel-Buffering', 'no');
+                res.setHeader('Cache-Control', fileData.isHidden === 1 ? 'private, max-age=300' : 'public, max-age=31536000, immutable');
+                if (totalSize > 0) res.setHeader('Content-Length', totalSize);
+                if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+                const completed = await this._streamTelegramMessage(
+                    client,
+                    msg,
+                    res,
+                    isAbortedRef,
+                    cacheWriteStream,
+                    (n) => { writtenBytes += n; },
+                    userid,
+                    { name: fileName, size: totalSize }
+                );
+
+                if (cacheWriteStream) {
+                    const streamToClose = cacheWriteStream;
+                    const tmpPath = tempCachePath;
+                    cacheWriteStream = null;
+                    tempCachePath = null;
+                    await new Promise(resolve => streamToClose.end(resolve));
+                    if (completed && writtenBytes === totalSize) {
+                        try { fs.renameSync(tmpPath, cachePath); } catch (_) {
+                            try { fs.unlinkSync(tmpPath); } catch (__) {}
+                        }
+                    } else {
+                        try { fs.unlinkSync(tmpPath); } catch (_) {}
+                    }
+                }
+
+                if (!res.writableEnded) res.end();
+                return;
             } else {
                 const absolutePath = path.join(__dirname, '../../..', fileData.url);
                 if (fs.existsSync(absolutePath)) {
-                    res.setHeader('Content-Type', fileData.mimetype || 'application/octet-stream');
+                    res.setHeader('Content-Type', contentType);
+                    res.setHeader('Accept-Ranges', 'bytes');
                     return res.sendFile(absolutePath);
                 } else {
                     if (fs.existsSync(thumbPath)) {
@@ -1039,11 +1196,151 @@ class FileController {
             }
             if (!res.headersSent) {
                 res.status(500).send(error.message);
+            } else if (!res.writableEnded) {
+                res.end();
             }
         } finally {
+            req.off('close', onClose);
+            if (cacheWriteStream) {
+                try { cacheWriteStream.destroy(); } catch (_) {}
+            }
+            if (tempCachePath && fs.existsSync(tempCachePath)) {
+                try { fs.unlinkSync(tempCachePath); } catch (_) {}
+            }
             await this._closeClient(client);
         }
     };
+
+    _parseHttpRange(rangeHeader, totalSize) {
+        if (!rangeHeader || !rangeHeader.startsWith('bytes=')) return null;
+        const spec = rangeHeader.replace(/^bytes=/, '').split(',')[0].trim();
+        const parts = spec.split('-');
+        if (parts.length !== 2) return null;
+
+        let start;
+        let end;
+
+        if (parts[0] === '' && parts[1] !== '') {
+            // Suffix range: bytes=-500
+            const suffixLen = parseInt(parts[1], 10);
+            if (!Number.isFinite(suffixLen) || suffixLen <= 0) return null;
+            start = Math.max(0, totalSize - suffixLen);
+            end = totalSize - 1;
+        } else {
+            start = parseInt(parts[0], 10);
+            if (!Number.isFinite(start) || start < 0 || start >= totalSize) return null;
+            if (parts[1] === '') {
+                // Open-ended range (bytes=start-): cap to 4 MB window for fast YouTube-style chunk buffering
+                end = Math.min(totalSize - 1, start + STREAM_CHUNK_WINDOW - 1);
+            } else {
+                end = parseInt(parts[1], 10);
+                if (!Number.isFinite(end) || end < start) return null;
+                end = Math.min(totalSize - 1, end, start + STREAM_MAX_RANGE_BYTES - 1);
+            }
+        }
+
+        return { start, end };
+    }
+
+    async _streamTelegramRange(client, msg, startByte, endByte, res, isAbortedRef, userid = null, metaInfo = null) {
+        if (!msg || !msg.media || endByte < startByte) return false;
+        const streamStart = Date.now();
+        let firstChunkMs = null;
+
+        let info = null;
+        try {
+            info = utils.getFileInfo(msg.media);
+        } catch (_) {
+            return false;
+        }
+        const location = info?.location;
+        const dcId = info?.dcId || client.session.dcId;
+        if (!location) return false;
+
+        // Align strictly to 512 KB (MT_PART_SIZE) so every Telegram DC accepts the offset cleanly
+        const firstChunkIdx = Math.floor(startByte / MT_PART_SIZE);
+        const lastChunkIdx = Math.floor(endByte / MT_PART_SIZE);
+        const totalChunks = lastChunkIdx - firstChunkIdx + 1;
+        const workerCount = Math.max(1, Math.min(MT_DOWNLOAD_WORKERS, totalChunks));
+        const stateRef = { location, dcId, rr: 0 };
+
+        const getSendersFn = (targetDc) => this._getDownloadSenders(userid, client, targetDc);
+        await getSendersFn(dcId);
+
+        const results = new Map();
+        let nextOffsetIdx = firstChunkIdx;
+        let nextWriteIdx = firstChunkIdx;
+        let bytesWritten = 0;
+        const expectedBytes = endByte - startByte + 1;
+        let fatalError = null;
+        let notify = null;
+        const wake = () => {
+            if (notify) {
+                const fn = notify;
+                notify = null;
+                fn();
+            }
+        };
+        const waitForChunk = () => new Promise(resolve => { notify = resolve; });
+
+        const launchWorkers = () => {
+            while (!fatalError && !isAbortedRef.aborted && !res.destroyed && nextOffsetIdx <= lastChunkIdx && (nextOffsetIdx - nextWriteIdx) < workerCount) {
+                const idx = nextOffsetIdx++;
+                const offset = idx * MT_PART_SIZE;
+                this._fetchGetFileChunk(client, getSendersFn, stateRef, offset, MT_PART_SIZE)
+                    .then((buf) => {
+                        results.set(idx, buf);
+                        wake();
+                    })
+                    .catch((err) => {
+                        if (!fatalError) fatalError = err;
+                        wake();
+                    });
+            }
+        };
+
+        launchWorkers();
+
+        while (nextWriteIdx <= lastChunkIdx) {
+            if (isAbortedRef.aborted || res.destroyed) return false;
+            if (fatalError) throw fatalError;
+
+            if (!results.has(nextWriteIdx)) {
+                await waitForChunk();
+                continue;
+            }
+
+            const rawBuf = results.get(nextWriteIdx);
+            results.delete(nextWriteIdx);
+            const currentIdx = nextWriteIdx++;
+            launchWorkers();
+
+            if (!rawBuf || rawBuf.length === 0) break;
+
+            const chunkFileStart = currentIdx * MT_PART_SIZE;
+            const sliceStart = Math.max(0, startByte - chunkFileStart);
+            const remaining = expectedBytes - bytesWritten;
+            const sliceEnd = Math.min(rawBuf.length, sliceStart + remaining);
+            if (sliceEnd <= sliceStart) continue;
+
+            const outBuf = (sliceStart === 0 && sliceEnd === rawBuf.length)
+                ? rawBuf
+                : rawBuf.subarray(sliceStart, sliceEnd);
+
+            if (firstChunkMs === null) firstChunkMs = Date.now() - streamStart;
+            bytesWritten += outBuf.length;
+
+            if (!res.write(outBuf)) {
+                await once(res, 'drain');
+            }
+            if (bytesWritten >= expectedBytes) break;
+        }
+
+        const totalMs = Date.now() - streamStart;
+        const mbps = totalMs > 0 ? ((bytesWritten / (1024 * 1024)) / (totalMs / 1000)).toFixed(2) : '0.00';
+        console.log(`[Stream 206] ${metaInfo?.name || 'media'} ${startByte}-${endByte} (${bytesWritten} B) | dc=${stateRef.dcId} | ttfb=${firstChunkMs ?? '-'}ms | total=${totalMs}ms | ${mbps} MB/s`);
+        return !isAbortedRef.aborted;
+    }
 
     async _getDownloadSenders(userid, client, dcId) {
         const effectiveDc = dcId || client.session.dcId;
@@ -2300,6 +2597,128 @@ class FileController {
             req.ResponseBody = { status: 200, message: "Upload canceled" };
             next();
         } catch (error) {
+            req.ResponseBody = { status: 500, message: error.message };
+            next();
+        }
+    };
+
+    recordRecentFile = async (req, res, next) => {
+        try {
+            const userid = req.headers['uid'];
+            const { fileId } = req.body || {};
+            if (!userid || !fileId) {
+                req.ResponseBody = { status: 400, message: "fileId is required." };
+                return next();
+            }
+
+            const ObjectId = Methods.getObjectId();
+            let fileObjId;
+            try {
+                fileObjId = new ObjectId(fileId);
+            } catch {
+                req.ResponseBody = { status: 400, message: "Invalid fileId." };
+                return next();
+            }
+
+            const fileResp = await MainDB.getmenual('tblcloud_files', new _File(), [
+                { $match: { _id: fileObjId, isDeleted: 0, isHidden: { $ne: 1 } } }
+            ]);
+            const fileDoc = fileResp?.ResultData?.[0];
+            if (!fileDoc) {
+                // Ignore missing/deleted/hidden files without erroring the preview
+                req.ResponseBody = { status: 200, message: "Skipped", data: null };
+                return next();
+            }
+
+            const userObjId = new ObjectId(userid);
+            // Verify owner or shared access
+            let hasAccess = String(fileDoc.userId) === String(userid);
+            if (!hasAccess) {
+                const directShare = await MainDB.getmenual('tblcloud_shares', new _Share(), [{
+                    $match: { itemId: fileDoc._id, itemType: 'file', sharedWithUserId: userObjId, canView: { $ne: false } }
+                }]);
+                if (directShare?.ResultData?.length > 0) {
+                    hasAccess = true;
+                } else if (fileDoc.parentFolderId) {
+                    const folderPerms = await ShareController._getFolderSharePermissions(fileDoc.parentFolderId, userid);
+                    if (folderPerms && folderPerms.canView !== false) {
+                        hasAccess = true;
+                    }
+                }
+            }
+
+            if (!hasAccess) {
+                req.ResponseBody = { status: 403, message: "No access to this file." };
+                return next();
+            }
+
+            const now = new Date();
+            const modelInfo = MainDB.createmodel('tblcloud_recent_files', new _RecentFile());
+            await modelInfo.objModel.findOneAndUpdate(
+                { userId: userObjId, fileId: fileObjId },
+                { $set: { openedAt: now } },
+                { upsert: true, new: true }
+            );
+
+            req.ResponseBody = {
+                status: 200,
+                message: "Recent file recorded",
+                data: { fileId: String(fileId), openedAt: now.toISOString() }
+            };
+            next();
+        } catch (error) {
+            console.error("recordRecentFile error:", error);
+            req.ResponseBody = { status: 500, message: error.message };
+            next();
+        }
+    };
+
+    getRecentFiles = async (req, res, next) => {
+        try {
+            const userid = req.headers['uid'];
+            const ObjectId = Methods.getObjectId();
+            const userObjId = new ObjectId(userid);
+
+            const modelInfo = MainDB.createmodel('tblcloud_recent_files', new _RecentFile());
+            const recentEntries = await modelInfo.objModel
+                .find({ userId: userObjId })
+                .sort({ openedAt: -1 })
+                .limit(50)
+                .lean();
+
+            if (!recentEntries.length) {
+                req.ResponseBody = { status: 200, message: "Fetched recent files", data: [] };
+                return next();
+            }
+
+            const fileIds = recentEntries.map(r => r.fileId);
+            const filesResp = await MainDB.getmenual('tblcloud_files', new _File(), [
+                { $match: { _id: { $in: fileIds }, isDeleted: 0, isHidden: { $ne: 1 } } }
+            ]);
+            const fileMap = new Map();
+            for (const f of (filesResp?.ResultData || [])) {
+                fileMap.set(String(f._id), f);
+            }
+
+            const orderedFiles = [];
+            for (const entry of recentEntries) {
+                const file = fileMap.get(String(entry.fileId));
+                if (!file) continue;
+                orderedFiles.push({
+                    ...file,
+                    openedAt: entry.openedAt,
+                    isShared: String(file.userId) !== String(userid)
+                });
+            }
+
+            req.ResponseBody = {
+                status: 200,
+                message: "Fetched recent files",
+                data: orderedFiles
+            };
+            next();
+        } catch (error) {
+            console.error("getRecentFiles error:", error);
             req.ResponseBody = { status: 500, message: error.message };
             next();
         }

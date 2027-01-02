@@ -74,6 +74,8 @@ router.delete(Config.endpointv1 + "/cloudnet/files/delete-permanent", authRequir
 
 router.post(Config.endpointv1 + "/cloudnet/star/toggle", authRequired, FileController.toggleStar, sendResponse);
 router.get(Config.endpointv1 + "/cloudnet/star", authRequired, FileController.getStarred, sendResponse);
+router.post(Config.endpointv1 + "/cloudnet/files/recent", authRequired, FileController.recordRecentFile, sendResponse);
+router.get(Config.endpointv1 + "/cloudnet/files/recent", authRequired, FileController.getRecentFiles, sendResponse);
 
 // Share System Routes
 router.post(Config.endpointv1 + "/cloudnet/shares/share", authRequired, ShareController.shareItem, sendResponse);
