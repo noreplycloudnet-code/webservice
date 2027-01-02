@@ -6,13 +6,14 @@ import ShareController from "./ShareController.js";
 import { verifyVaultToken } from "./VaultController.js";
 import _TelegramSession from "../../model/TelegramSession.js";
 import _UploadSession from "../../model/UploadSession.js";
-import { TelegramClient, Api } from "telegram";
+import { TelegramClient, Api, utils } from "telegram";
 import { CustomFile } from "telegram/client/uploads.js";
 import { StringSession } from "telegram/sessions/index.js";
 import { readBigIntFromBuffer, generateRandomBytes } from "telegram/Helpers.js";
 import bigInt from "big-integer";
 import fs from 'fs';
 import path from 'path';
+import { once } from 'events';
 import { fileURLToPath } from 'url';
 import { v4 as uuidv4 } from 'uuid';
 
@@ -25,6 +26,7 @@ const cacheDir = path.join(uploadDir, 'cache');
 export const uploadProgressMap = new Map();
 const chunkedUploads = new Map(); // uploadId -> session metadata (0 bytes on disk)
 const activeTelegramClients = new Map(); // userid -> { client, lastUsed }
+const downloadSenderPools = new Map(); // `${userid}:${dcId}` -> { senders, rr, initPromise, lastUsed }
 
 if (!fs.existsSync(uploadDir)) {
     fs.mkdirSync(uploadDir, { recursive: true });
@@ -36,9 +38,34 @@ if (!fs.existsSync(cacheDir)) {
     fs.mkdirSync(cacheDir, { recursive: true });
 }
 
-// Disconnect idle pooled clients after 15 minutes
+// Sweep leftover orphan .tmp_* files from crashed/restarted downloads on startup
+try {
+    const staleThreshold = Date.now() - 5 * 60 * 1000;
+    for (const entry of fs.readdirSync(cacheDir)) {
+        if (!entry.includes('.tmp_')) continue;
+        const fullPath = path.join(cacheDir, entry);
+        try {
+            const st = fs.statSync(fullPath);
+            if (st.isFile() && st.mtimeMs < staleThreshold) {
+                fs.unlinkSync(fullPath);
+            }
+        } catch (_) {}
+    }
+} catch (_) {}
+
+// Disconnect idle pooled clients & download sender pools after 15 minutes
 setInterval(() => {
     const now = Date.now();
+    for (const [poolKey, pool] of downloadSenderPools.entries()) {
+        if (now - pool.lastUsed > 15 * 60 * 1000) {
+            for (const s of pool.senders) {
+                if (s && !s._isMainRef) {
+                    try { s.disconnect(); } catch (_) {}
+                }
+            }
+            downloadSenderPools.delete(poolKey);
+        }
+    }
     for (const [uid, item] of activeTelegramClients.entries()) {
         if (now - item.lastUsed > 15 * 60 * 1000) {
             try {
@@ -57,6 +84,10 @@ const HTTP_CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB — fast, low-RAM, avoids Rende
 const LARGE_FILE_THRESHOLD = 10 * 1024 * 1024; // Telegram uses SaveBigFilePart above 10 MB
 const MT_UPLOAD_CONCURRENCY = 4; // Balanced for 512 MB RAM servers
 const MT_SENDER_POOL_SIZE = 2; // 2 parallel MTProto TCP connections per session
+const MT_DOWNLOAD_WORKERS = 4; // 4 concurrent 512 KB GetFile requests (~2 MB max RAM in flight)
+const MT_DOWNLOAD_SENDERS = 3; // Up to 3 parallel TCP connections per DC for downloads
+const DOWNLOAD_CHUNK_TIMEOUT_MS = 12000; // Fail fast if a single TCP chunk stalls
+const DOWNLOAD_SENDER_CONNECT_TIMEOUT_MS = 6000;
 const SOCKET_EMIT_INTERVAL_MS = 3000; // Frontend already tracks live progress locally; avoid flooding Render socket service
 const MAX_LOCAL_CACHE_SIZE = 25 * 1024 * 1024; // Only cache files <= 25 MB locally to avoid ENOSPC
 
@@ -390,6 +421,17 @@ class FileController {
     async _invalidateTelegramSession(userid) {
         if (!userid) return;
         const uidStr = String(userid);
+        const prefix = `${uidStr}:`;
+        for (const [poolKey, pool] of downloadSenderPools.entries()) {
+            if (poolKey.startsWith(prefix)) {
+                for (const s of pool.senders) {
+                    if (s && !s._isMainRef) {
+                        try { s.disconnect(); } catch (_) {}
+                    }
+                }
+                downloadSenderPools.delete(poolKey);
+            }
+        }
         const existing = activeTelegramClients.get(uidStr);
         if (existing) {
             activeTelegramClients.delete(uidStr);
@@ -1003,8 +1045,272 @@ class FileController {
         }
     };
 
+    async _getDownloadSenders(userid, client, dcId) {
+        const effectiveDc = dcId || client.session.dcId;
+        const isHomeDc = effectiveDc === client.session.dcId;
+        const poolKey = `${String(userid || 'anon')}:${effectiveDc}`;
+
+        let pool = downloadSenderPools.get(poolKey);
+        if (!pool) {
+            pool = { senders: [], rr: 0, initPromise: null, lastUsed: Date.now() };
+            downloadSenderPools.set(poolKey, pool);
+        }
+        pool.lastUsed = Date.now();
+
+        // Keep only live connected senders belonging to this client
+        pool.senders = pool.senders.filter(s => s && s._ownerClient === client && typeof s.isConnected === 'function' && s.isConnected());
+
+        // Always include the already-connected home sender first (0ms wait)
+        if (isHomeDc && client._sender && typeof client._sender.isConnected === 'function' && client._sender.isConnected()) {
+            if (!pool.senders.includes(client._sender)) {
+                client._sender._ownerClient = client;
+                client._sender._isMainRef = true;
+                pool.senders.unshift(client._sender);
+            }
+        }
+
+        if (pool.senders.length >= MT_DOWNLOAD_SENDERS) {
+            return pool.senders;
+        }
+
+        if (pool.initPromise) {
+            await pool.initPromise;
+            pool.senders = pool.senders.filter(s => s && s._ownerClient === client && typeof s.isConnected === 'function' && s.isConnected());
+            return pool.senders.length > 0 ? pool.senders : [client._sender];
+        }
+
+        pool.initPromise = (async () => {
+            try {
+                // If cross-DC file and pool is empty, borrow primary sender for that DC first
+                if (pool.senders.length === 0) {
+                    const primary = await client.getSender(effectiveDc);
+                    if (primary) {
+                        primary._ownerClient = client;
+                        primary._isMainRef = true;
+                        pool.senders.push(primary);
+                    }
+                }
+
+                const needed = Math.max(0, MT_DOWNLOAD_SENDERS - pool.senders.length);
+                if (needed > 0 && typeof client._createExportedSender === 'function' && typeof client._connectSender === 'function') {
+                    const extras = await Promise.allSettled(
+                        Array.from({ length: needed }, async () => {
+                            const s = client._createExportedSender(effectiveDc);
+                            let timedOut = false;
+                            const timerRef = { id: null };
+                            const connectPromise = client._connectSender(s, effectiveDc).then((connected) => {
+                                if (timedOut && connected && !connected._isMainRef) {
+                                    connected.disconnect().catch(() => {});
+                                }
+                                return connected;
+                            });
+                            const timeoutPromise = new Promise((_, reject) => {
+                                timerRef.id = setTimeout(() => {
+                                    timedOut = true;
+                                    try { s.disconnect(); } catch (_) {}
+                                    reject(new Error('Download extra sender connect timeout'));
+                                }, DOWNLOAD_SENDER_CONNECT_TIMEOUT_MS);
+                            });
+                            try {
+                                return await Promise.race([connectPromise, timeoutPromise]);
+                            } finally {
+                                clearTimeout(timerRef.id);
+                            }
+                        })
+                    );
+                    for (const res of extras) {
+                        if (res.status === 'fulfilled' && res.value && !pool.senders.includes(res.value)) {
+                            res.value._ownerClient = client;
+                            res.value._isMainRef = false;
+                            pool.senders.push(res.value);
+                        }
+                    }
+                }
+            } catch (e) {
+                console.warn('Download sender pool warning:', e?.message || e);
+            }
+        })().finally(() => {
+            pool.initPromise = null;
+        });
+
+        await pool.initPromise;
+        return pool.senders.length > 0 ? pool.senders : [client._sender];
+    }
+
+    async _fetchGetFileChunk(client, getSendersFn, stateRef, offset, limit) {
+        let lastErr = null;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+            const senders = await getSendersFn(stateRef.dcId);
+            const sender = senders[stateRef.rr++ % senders.length];
+            const req = new Api.upload.GetFile({
+                location: stateRef.location,
+                offset: bigInt(offset),
+                limit
+            });
+
+            let timerId = null;
+            try {
+                const invokePromise = client.invokeWithSender(req, sender);
+                const timeoutPromise = new Promise((_, reject) => {
+                    timerId = setTimeout(() => reject(new Error('CHUNK_TIMEOUT')), DOWNLOAD_CHUNK_TIMEOUT_MS);
+                });
+                const result = await Promise.race([invokePromise, timeoutPromise]);
+                if (result instanceof Api.upload.FileCdnRedirect) {
+                    throw new Error('CDN redirect not supported');
+                }
+                return result.bytes || Buffer.alloc(0);
+            } catch (err) {
+                lastErr = err;
+                if (isTelegramSessionRevokedError(err)) throw err;
+                const msgText = String(err?.errorMessage || err?.message || '');
+                if (err?.newDc) {
+                    stateRef.dcId = err.newDc;
+                    continue;
+                }
+                if (msgText.includes('FLOOD_WAIT') && err?.seconds) {
+                    await new Promise(r => setTimeout(r, Math.min(err.seconds, 10) * 1000));
+                    continue;
+                }
+                if (attempt < 3) {
+                    await new Promise(r => setTimeout(r, 250 * attempt));
+                    continue;
+                }
+            } finally {
+                if (timerId) clearTimeout(timerId);
+            }
+        }
+        throw lastErr || new Error('Failed to fetch file chunk from Telegram');
+    }
+
+    async _streamTelegramMessage(client, msg, res, isAbortedRef, cacheWriteStream = null, onBytes = null, userid = null, metaInfo = null) {
+        if (!msg || !msg.media) return false;
+        const streamStart = Date.now();
+        let firstChunkMs = null;
+        let streamedBytes = 0;
+
+        let info = null;
+        try {
+            info = utils.getFileInfo(msg.media);
+        } catch (_) {
+            info = null;
+        }
+
+        const totalSize = info?.size ? Number(info.size.toString()) : Number(metaInfo?.size || 0);
+        const location = info?.location;
+        const dcId = info?.dcId || client.session.dcId;
+
+        // Fallback to sequential iterDownload only if location or size cannot be determined
+        if (!location || !Number.isFinite(totalSize) || totalSize <= 0) {
+            const iter = client.iterDownload({
+                file: msg.media,
+                requestSize: MT_PART_SIZE
+            });
+            for await (const chunk of iter) {
+                if (isAbortedRef.aborted || res.destroyed) return false;
+                if (!chunk || chunk.length === 0) continue;
+                if (firstChunkMs === null) firstChunkMs = Date.now() - streamStart;
+                streamedBytes += chunk.length;
+                if (cacheWriteStream) cacheWriteStream.write(chunk);
+                if (onBytes) onBytes(chunk.length);
+                if (!res.write(chunk)) {
+                    await once(res, 'drain');
+                }
+            }
+            const totalMs = Date.now() - streamStart;
+            const mbps = totalMs > 0 ? ((streamedBytes / (1024 * 1024)) / (totalMs / 1000)).toFixed(2) : '0.00';
+            console.log(`[Download/seq] ${metaInfo?.name || 'file'} (${streamedBytes} B) | dc=${dcId} | meta=${metaInfo?.metaMs ?? '-'}ms | ttfb=${firstChunkMs ?? '-'}ms | total=${totalMs}ms | ${mbps} MB/s`);
+            return !isAbortedRef.aborted;
+        }
+
+        const totalChunks = Math.ceil(totalSize / MT_PART_SIZE);
+        const workerCount = Math.max(1, Math.min(MT_DOWNLOAD_WORKERS, totalChunks));
+        const poolKey = `${String(userid || 'anon')}:${dcId}`;
+        const stateRef = { location, dcId, rr: 0 };
+
+        // Ensure warm parallel sender pool for this DC
+        const senderStart = Date.now();
+        const getSendersFn = (targetDc) => this._getDownloadSenders(userid, client, targetDc);
+        await getSendersFn(dcId);
+        const senderMs = Date.now() - senderStart;
+
+        const results = new Map(); // chunkIndex -> Buffer
+        let nextToDispatch = 0;
+        let nextToWrite = 0;
+        let fatalError = null;
+        let notify = null;
+        const wake = () => {
+            if (notify) {
+                const fn = notify;
+                notify = null;
+                fn();
+            }
+        };
+        const waitForChunk = () => new Promise(resolve => { notify = resolve; });
+
+        const launchWorkers = () => {
+            while (!fatalError && !isAbortedRef.aborted && !res.destroyed && nextToDispatch < totalChunks && (nextToDispatch - nextToWrite) < workerCount) {
+                const idx = nextToDispatch++;
+                const offset = idx * MT_PART_SIZE;
+                this._fetchGetFileChunk(client, getSendersFn, stateRef, offset, MT_PART_SIZE)
+                    .then((buf) => {
+                        results.set(idx, buf);
+                        wake();
+                    })
+                    .catch((err) => {
+                        if (!fatalError) fatalError = err;
+                        wake();
+                    });
+            }
+        };
+
+        launchWorkers();
+
+        while (nextToWrite < totalChunks) {
+            if (isAbortedRef.aborted || res.destroyed) return false;
+            if (fatalError) throw fatalError;
+
+            if (!results.has(nextToWrite)) {
+                await waitForChunk();
+                continue;
+            }
+
+            const chunk = results.get(nextToWrite);
+            results.delete(nextToWrite);
+            nextToWrite++;
+
+            // Keep the sliding window full immediately before awaiting drain
+            launchWorkers();
+
+            if (!chunk || chunk.length === 0) continue;
+            if (firstChunkMs === null) firstChunkMs = Date.now() - streamStart;
+            streamedBytes += chunk.length;
+            if (cacheWriteStream) cacheWriteStream.write(chunk);
+            if (onBytes) onBytes(chunk.length);
+            if (!res.write(chunk)) {
+                await once(res, 'drain');
+            }
+        }
+
+        const pool = downloadSenderPools.get(poolKey);
+        const totalMs = Date.now() - streamStart;
+        const mbps = totalMs > 0 ? ((streamedBytes / (1024 * 1024)) / (totalMs / 1000)).toFixed(2) : '0.00';
+        console.log(`[Download] ${metaInfo?.name || 'file'} (${streamedBytes} B) | dc=${stateRef.dcId} | senders=${pool?.senders?.length || 1} | meta=${metaInfo?.metaMs ?? '-'}ms | sender=${senderMs}ms | ttfb=${firstChunkMs ?? '-'}ms | total=${totalMs}ms | ${mbps} MB/s`);
+
+        return !isAbortedRef.aborted;
+    }
+
     downloadFile = async (req, res, next) => {
         let client = null;
+        let tempCachePath = null;
+        let cacheWriteStream = null;
+        const isAbortedRef = { aborted: false };
+        const onClose = () => {
+            if (!res.writableEnded) {
+                isAbortedRef.aborted = true;
+            }
+        };
+        req.on('close', onClose);
+
         try {
             const { fileId } = req.body;
             const ObjectId = Methods.getObjectId();
@@ -1050,7 +1356,6 @@ class FileController {
             }
 
             const cachePath = path.join(cacheDir, `${fileId}`);
-            const thumbPath = path.join(thumbDir, `${fileId}.jpg`);
             const fileName = fileData.name || `${fileId}`;
             const ext = path.extname(fileName).toLowerCase();
             let contentType = fileData.mimetype;
@@ -1058,10 +1363,16 @@ class FileController {
                 if (ext === '.pdf') contentType = 'application/pdf';
                 else if (['.jpg', '.jpeg'].includes(ext)) contentType = 'image/jpeg';
                 else if (ext === '.png') contentType = 'image/png';
+                else if (ext === '.webp') contentType = 'image/webp';
+                else if (ext === '.gif') contentType = 'image/gif';
+                else if (ext === '.mp4') contentType = 'video/mp4';
+                else if (ext === '.webm') contentType = 'video/webm';
+                else if (ext === '.mkv') contentType = 'video/x-matroska';
+                else if (ext === '.mp3') contentType = 'audio/mpeg';
                 else contentType = 'application/octet-stream';
             }
 
-            // 1. ULTRA-FAST SUB-10MS INSTANT DISK CACHE FOR FULL-RES DOWNLOADS
+            // 1. Sub-10ms disk cache hit for small verified full-resolution files
             if (fs.existsSync(cachePath)) {
                 if (isValidCachedFile(cachePath, fileData.size)) {
                     res.setHeader('Content-Disposition', 'attachment; filename="' + encodeURIComponent(fileName) + '"');
@@ -1075,64 +1386,123 @@ class FileController {
 
             if (fileData.telegramMessageId) {
                 const userid = req.headers['uid'] || fileData.userId?.toString();
+                const metaStart = Date.now();
                 client = await this._getTelegramClient(userid);
-                
-                try {
-                    res.setHeader('Content-Disposition', 'attachment; filename="' + encodeURIComponent(fileName) + '"');
-                    res.setHeader('Content-Type', contentType);
-                    if (fileData.size) {
-                        res.setHeader('Content-Length', fileData.size);
+
+                if (fileData.isSplit && Array.isArray(fileData.parts) && fileData.parts.length > 0) {
+                    const sortedParts = [...fileData.parts].sort((a, b) => a.partIndex - b.partIndex);
+                    const msgIds = sortedParts.map(p => p.telegramMessageId).filter(Boolean);
+                    // Single batched Telegram API call for all split part metadata
+                    const messages = await client.getMessages("me", { ids: msgIds });
+                    const metaMs = Date.now() - metaStart;
+                    const msgMap = new Map();
+                    for (const m of (messages || [])) {
+                        if (m && m.id) msgMap.set(m.id, m);
                     }
 
-                    if (fileData.isSplit && Array.isArray(fileData.parts) && fileData.parts.length > 0) {
-                        const sortedParts = [...fileData.parts].sort((a, b) => a.partIndex - b.partIndex);
-                        for (const part of sortedParts) {
-                            const messages = await client.getMessages("me", { ids: [part.telegramMessageId] });
-                            if (messages && messages[0]) {
-                                const partBuffer = await client.downloadMedia(messages[0], {});
-                                if (partBuffer) {
-                                    res.write(partBuffer);
-                                }
-                            }
-                        }
-                        return res.end();
-                    } else {
-                        const messages = await client.getMessages("me", { ids: [fileData.telegramMessageId] });
-                        if (messages && messages.length > 0 && messages[0]) {
-                            const buffer = await client.downloadMedia(messages[0], {});
-                            if (buffer && buffer.length > 0) {
-                                try {
-                                    fs.writeFileSync(cachePath, buffer);
-                                    if (fileData.mimetype?.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif)$/i.test(fileData.name)) {
-                                        fs.writeFileSync(thumbPath, buffer);
-                                    }
-                                } catch (_) {}
-                            }
-                            return res.send(buffer);
-                        } else {
-                            req.ResponseBody = { status: 404, message: "File not found on Telegram." };
-                            return next();
-                        }
+                    res.setHeader('Content-Disposition', 'attachment; filename="' + encodeURIComponent(fileName) + '"');
+                    res.setHeader('Content-Type', contentType);
+                    res.setHeader('X-Accel-Buffering', 'no');
+                    if (fileData.size) res.setHeader('Content-Length', fileData.size);
+                    if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+                    for (const part of sortedParts) {
+                        if (isAbortedRef.aborted) break;
+                        const msg = msgMap.get(part.telegramMessageId);
+                        if (!msg) continue;
+                        const ok = await this._streamTelegramMessage(client, msg, res, isAbortedRef, null, null, userid, { name: `${fileName} (part ${part.partIndex})`, size: part.size, metaMs });
+                        if (!ok) break;
                     }
-                } finally {
-                    await this._closeClient(client);
-                    client = null;
+                    if (!res.writableEnded) res.end();
+                    return;
                 }
+
+                const messages = await client.getMessages("me", { ids: [fileData.telegramMessageId] });
+                const metaMs = Date.now() - metaStart;
+                const msg = messages?.[0];
+                if (!msg) {
+                    req.ResponseBody = { status: 404, message: "File not found on Telegram." };
+                    return next();
+                }
+
+                // Stream 512 KB chunks straight to client (instant TTFB, ~2 MB max RAM even for 2+ GB files)
+                const shouldCache = Number(fileData.size) > 0 && Number(fileData.size) <= MAX_LOCAL_CACHE_SIZE && fileData.isHidden !== 1;
+                let writtenBytes = 0;
+                if (shouldCache) {
+                    tempCachePath = `${cachePath}.tmp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+                    try {
+                        cacheWriteStream = fs.createWriteStream(tempCachePath);
+                        cacheWriteStream.on('error', () => {
+                            cacheWriteStream = null;
+                        });
+                    } catch (_) {
+                        cacheWriteStream = null;
+                        tempCachePath = null;
+                    }
+                }
+
+                res.setHeader('Content-Disposition', 'attachment; filename="' + encodeURIComponent(fileName) + '"');
+                res.setHeader('Content-Type', contentType);
+                res.setHeader('X-Accel-Buffering', 'no');
+                if (fileData.size) res.setHeader('Content-Length', fileData.size);
+                if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+                const completed = await this._streamTelegramMessage(
+                    client,
+                    msg,
+                    res,
+                    isAbortedRef,
+                    cacheWriteStream,
+                    (n) => { writtenBytes += n; },
+                    userid,
+                    { name: fileName, size: fileData.size, metaMs }
+                );
+
+                // Commit temp cache atomically only if full file finished cleanly with exact size
+                if (cacheWriteStream) {
+                    const streamToClose = cacheWriteStream;
+                    const tmpPath = tempCachePath;
+                    cacheWriteStream = null;
+                    tempCachePath = null;
+                    await new Promise(resolve => streamToClose.end(resolve));
+                    if (completed && writtenBytes === Number(fileData.size)) {
+                        try { fs.renameSync(tmpPath, cachePath); } catch (_) {
+                            try { fs.unlinkSync(tmpPath); } catch (__) {}
+                        }
+                    } else {
+                        try { fs.unlinkSync(tmpPath); } catch (_) {}
+                    }
+                }
+
+                if (!res.writableEnded) res.end();
+                return;
             } else {
                 // Fallback for legacy files
                 const absolutePath = path.join(__dirname, '../../..', fileData.url);
-                res.download(absolutePath, fileData.name);
+                return res.download(absolutePath, fileData.name);
             }
         } catch (error) {
             console.error("Download error:", error);
             if (isTelegramSessionRevokedError(error)) {
                 await this._invalidateTelegramSession(req.headers['uid']);
-                req.ResponseBody = getRevokedTelegramResponse();
+                if (!res.headersSent) {
+                    req.ResponseBody = getRevokedTelegramResponse();
+                    return next();
+                }
+            }
+            if (!res.headersSent) {
+                req.ResponseBody = { status: 500, message: error.message };
                 return next();
             }
-            req.ResponseBody = { status: 500, message: error.message };
-            next();
+            if (!res.writableEnded) res.end();
         } finally {
+            req.off('close', onClose);
+            if (cacheWriteStream) {
+                try { cacheWriteStream.destroy(); } catch (_) {}
+            }
+            if (tempCachePath && fs.existsSync(tempCachePath)) {
+                try { fs.unlinkSync(tempCachePath); } catch (_) {}
+            }
             await this._closeClient(client);
         }
     };
